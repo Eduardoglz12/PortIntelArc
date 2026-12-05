@@ -3652,12 +3652,13 @@ impl State {
             // through a table: they upload it, and check it at every
             // submission that samples it.
             let tabled = rest(6, || crate::texture::is_staged(resource));
+            let aliased = rest(6, || crate::resource::alias_of(resource).is_some());
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
+            let same = !tabled && !aliased && timed(2, || crate::texture::unchanged(resource, first));
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
@@ -3694,7 +3695,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if late && !tabled && !aliased && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })

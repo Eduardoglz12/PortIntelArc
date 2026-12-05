@@ -209,7 +209,7 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         if !wait.is_zero() {
-            std::thread::sleep(wait);
+            pace_wait(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
@@ -245,6 +245,27 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// Hybrid sleep + high-resolution QPC spin wait (`VICTORY_HYBRID_PACE=0` falls
+/// back to plain `std::thread::sleep`): sleeps until ~1.5 ms before the target
+/// deadline to keep CPU power low, then spin-waits on `Instant::now()` (QPC on
+/// Windows) for sub-100 us frame-pacing precision.
+fn pace_wait(wait: Duration) {
+    static HYBRID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*HYBRID.get_or_init(|| std::env::var_os("VICTORY_HYBRID_PACE").is_none_or(|v| v != "0")) {
+        std::thread::sleep(wait);
+        return;
+    }
+    const SPIN_MARGIN: Duration = Duration::from_micros(1_500);
+    const SLEEP_THRESHOLD: Duration = Duration::from_micros(2_000);
+    let deadline = Instant::now() + wait;
+    if wait > SLEEP_THRESHOLD {
+        std::thread::sleep(wait - SPIN_MARGIN);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

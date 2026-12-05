@@ -1,24 +1,27 @@
-Foxhound (pre-release)
-======================
+Foxhound — Intel Arc Edition
+============================
 
-A compatibility layer that runs one Xbox Series title on Windows.
-No game files are included, and none will be: bring your own copy.
+A compatibility layer that runs one Xbox Series title natively on Windows,
+optimized for Intel Arc GPUs (Battlemage B580, Xe2-HPG, 12 GB) with full
+Intel XeSS 2 support (XeSS-SR XMX + XeSS-FG + XeLL).
+No game files or Intel DLLs are included: bring your own copy.
 
 What you need
 -------------
 - Your own copy of the title (its folder with the .exe).
-- Windows 11, 64-bit (Windows 10's Direct3D 12 lacks Shader Model 6.6; the
-  program says so and stops), a DirectX 12 graphics card with current drivers.
-- 32 GB of RAM (the tested run has 27 GB committed: keep the page file on), an
-  SSD for the title's files.
+- Windows 11, 64-bit (or Windows 10 with the D3D12 Agility SDK), Intel Arc
+  graphics card (B580 12 GB recommended) with Resizable BAR (ReBAR) enabled
+  in BIOS and current Intel Arc Graphics drivers.
+- 32 GB of RAM (keep Windows' page file enabled), an SSD for the title's files.
 - 12 GB of video memory for the Series X profile at 1440p. Less: choose the
   Series S profile ("1080p class").
-- Only for DLSS: NVIDIA's Streamline SDK, downloaded by you from NVIDIA
-  (github.com/NVIDIA-RTX/Streamline, a release .zip; its licence does not let
-  it be shipped here).
+- For Intel XeSS 2 (XeSS-SR XMX, XeSS-FG 2x/3x/4x, XeLL): download the Intel
+  XeSS SDK from https://github.com/intel/xess/releases, unpack its bin\ folder
+  (libxess.dll, libxess_fg.dll, libxell.dll), and select it in the launcher's
+  "XeSS 2 SDK folder" row (or place it in a `xess` folder beside Foxhound.exe).
 
-Tested on one PC only: RTX 4070 SUPER 12 GB, Ryzen 7 7800X3D, 32 GB RAM,
-Windows 11, 1440p, Series X profile, DLSS Quality.
+Verified on: Intel Arc B580 Graphics (12 GB, Xe2-HPG, driver 32.0.101.9175),
+Windows 11, 1440p Series X profile, Intel XeSS 2 (SR XMX + FG up to 4x + XeLL).
 
 Start
 -----
@@ -61,16 +64,17 @@ stick press, arrow keys = d-pad.
 
 Settings
 --------
-Resolution       1080p class = Series S profile (lightest, no DLSS);
-                 1440p or 4K = Series X profile.
-DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
-                 needs the Streamline folder.
-Frame Generation RTX 40 or later, with DLSS. Experimental.
+Resolution       1080p class = Series S profile (lightest);
+                 1440p, 3440x1440 ultrawide, or 4K = Series X profile.
+Intel XeSS-SR    Off / Native AA / Ultra Quality Plus / Ultra Quality /
+                 Quality / Balanced / Performance (XMX hardware acceleration).
+XeSS-FG FrameGen Off / Intel XeSS-FG 2x, 3x, 4x + XeLL / AMD FSR 3 / Lossless.
+Intel XeLL       Auto (On with XeSS-FG) / Always On / On + Sleep / Off.
 Display          Fullscreen (borderless) / borderless window / window.
 VRAM limit       The most video memory the layer plans with. Auto = what
-                 Windows reports for your card.
+                 Windows reports for your card (12 GB on Arc B580).
 Texture loading  All detail loaded (12 GB or more) / detail on demand.
-Frame rate       The title's own 30 fps / a 60 fps target (experimental).
+Frame rate       The title's own 30 fps / 40 fps / 60 fps target.
 Process priority Normal / above normal / high.
 Further switches One NAME=value a line; see the repository's README.
 

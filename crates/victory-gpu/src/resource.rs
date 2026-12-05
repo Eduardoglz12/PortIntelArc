@@ -260,6 +260,11 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
 /// The title also renders to R9G9B9E5 (67), which no PC GPU does: 16-bit
 /// float RGBA stands in, with at least R9G9B9E5's precision and range.
+/// On Intel Arc (Xe2-HPG), full-screen 8-bpp R8_UNORM (61) render-target/UAV
+/// surfaces lose 128x32 (4 KiB Tile4) blocks on `y / 32 % 3 == 1` (producing
+/// dark horizontal stripes across the sun shadow mask); R16_UNORM (56) stands
+/// in with identical single-channel [0, 1] semantics, higher precision, and
+/// 16-bpp 64x32 Tile4 layout (opt-out: `VICTORY_INTEL_R8_STANDIN=0`).
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
@@ -267,6 +272,49 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+    #[cfg(windows)]
+    if format == 61 {
+        use windows::Win32::Graphics::Direct3D12::*;
+        static PROMOTE_R8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let promote = *PROMOTE_R8.get_or_init(|| {
+            if std::env::var_os("VICTORY_INTEL_R8_STANDIN").is_some_and(|v| v == "0") {
+                return false;
+            }
+            let Some(host) = crate::host::host() else {
+                return false;
+            };
+            if !crate::indirect::intel(&host.device) {
+                return false;
+            }
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(56),
+                ..Default::default()
+            };
+            // SAFETY: a plain query into our own structure.
+            let asked = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                )
+            };
+            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+                | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+            let ok = asked.is_ok() && support.Support1.0 & both == both;
+            if ok {
+                tracing::info!(
+                    format = 61,
+                    stand_in = 56,
+                    "Intel Arc: R16_UNORM stands in for R8_UNORM render-target/UAV textures (VICTORY_INTEL_R8_STANDIN=0 turns off)"
+                );
+            }
+            ok
+        });
+        if promote {
+            return 56;
+        }
+        return format;
+    }
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
@@ -1948,8 +1996,35 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// How near its budget the card's memory in use may come before
 /// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
+
+/// Effective local VRAM usage passed to [`crate::host::vram_keep_below`] by
+/// [`let_go_idle`]. Normally free space inside texture blocks is credited back
+/// so new textures reuse holes without evicting active ones; however, when
+/// actual DXGI local usage is already at `budget - REAL_MARGIN` (where
+/// `VICTORY_ROOM_REAL` refuses new textures) or heavy non-local shared-RAM
+/// spill is occurring while local VRAM is >= 85%, stop crediting fragmented
+/// holes so idle textures actually evict and allow partially-empty blocks to
+/// drain.
+#[cfg(any(windows, test))]
+fn effective_evict_used(
+    budget: u64,
+    used: u64,
+    shared_budget: u64,
+    shared_used: u64,
+    texture_room: u64,
+    kept: u64,
+    room_real: bool,
+) -> u64 {
+    let credited = used.saturating_sub(texture_room).saturating_add(kept);
+    let spill = budget > 0
+        && shared_budget > 0
+        && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 45
+        && u128::from(used) * 100 >= u128::from(budget) * 85;
+    let real_pressure = (room_real && used.saturating_add(REAL_MARGIN) > budget) || spill;
+    if real_pressure { credited.max(used) } else { credited }
+}
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
 #[cfg(windows)]
@@ -2397,11 +2472,18 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+        Some([budget, used, shared_budget, shared_used]) if keep => {
+            let kept = crate::shadow::card_room_kept() + targets_room_kept();
+            let effective = effective_evict_used(
+                budget,
+                used,
+                shared_budget,
+                shared_used,
+                crate::pool::texture_room(),
+                kept,
+                crate::toggled!("VICTORY_ROOM_REAL"),
+            );
+            crate::host::vram_keep_below(budget, effective, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -5375,6 +5457,30 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(back_room(line, line + MIB), 0);
         // Less than the cap left: only what is left.
         assert_eq!(back_room(line, line - 32 * MIB), 32 * MIB);
+    }
+
+    #[test]
+    fn eviction_does_not_deadlock_on_fragmented_blocks_at_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 11_078 * MIB;
+        let used = 10_719 * MIB;
+        let texture_room = 1_029 * MIB;
+        // Normal headroom: fragmented pool space is credited.
+        assert_eq!(
+            effective_evict_used(budget, 8_000 * MIB, 11_439 * MIB, 2_000 * MIB, texture_room, 0, true),
+            6_971 * MIB
+        );
+        // Under heavy non-local spill at 96.8% local VRAM (Arc B580 scenario):
+        // do not credit fragmented holes so idle textures actually evict.
+        assert_eq!(
+            effective_evict_used(budget, used, 11_439 * MIB, 5_211 * MIB, texture_room, 0, true),
+            used
+        );
+        // Within REAL_MARGIN of budget even with zero shared spill:
+        assert_eq!(
+            effective_evict_used(budget, budget - 128 * MIB, 11_439 * MIB, 0, texture_room, 0, true),
+            budget - 128 * MIB
+        );
     }
 
     /// The room kept for render targets goes once the world's targets are

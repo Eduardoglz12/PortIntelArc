@@ -30,14 +30,27 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// card's memory take [`texture_block`] instead.
 const BLOCK: u64 = 64 << 20;
 
+/// Default texture block size in card memory: 32 MiB on `<= 12 GiB` local VRAM
+/// budgets (such as Intel Arc B580 12 GB or RTX 4070 12 GB) so partially-empty
+/// blocks drain and return to D3D12 with roughly half the internal
+/// fragmentation, 64 MiB ([`BLOCK`]) on larger cards or when unknown.
+fn default_texture_block(vram_budget: Option<u64>) -> u64 {
+    const TWELVE_GIB: u64 = 12 << 30;
+    match vram_budget {
+        Some(budget) if budget > 0 && budget <= TWELVE_GIB => 32 << 20,
+        _ => BLOCK,
+    }
+}
+
 /// Bytes of a texture block in the card's memory: `VICTORY_TEXTURE_BLOCK_MB`
-/// (a power of two from 8 to 256; 64, [`BLOCK`], unless given).
+/// (a power of two from 8 to 256; defaults to 32 MiB on `<= 12 GiB` budgets and
+/// 64 MiB, [`BLOCK`], otherwise).
 ///
 /// A block goes back to the card only when no texture is left in it. In 20
 /// minutes of play (2026-11-28, RTX 4070 SUPER, budget 11,013 MB) 1.1 to 1.9
 /// GB lay free inside texture blocks while the card stood past its budget and
 /// 24,000 textures were made in the PC's memory: smaller blocks empty sooner
-/// (an experiment; pieces over half a block are allocations of their own).
+/// (pieces over half a block are allocations of their own).
 fn texture_block() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -45,16 +58,32 @@ fn texture_block() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|mb| mb.is_power_of_two() && (8..=256).contains(mb))
-            .map_or(BLOCK, |mb| mb << 20)
+            .map_or_else(
+                || default_texture_block(crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b)),
+                |mb| mb << 20,
+            )
     })
 }
 
+/// Default for [`pack`]: enabled on `<= 12 GiB` local VRAM budgets so the
+/// emptiest blocks drain and return whole to D3D12 instead of trapping ~1 GB of
+/// fragmented free space while the card is at its budget.
+fn default_pack(vram_budget: Option<u64>) -> bool {
+    const TWELVE_GIB: u64 = 12 << 30;
+    matches!(vram_budget, Some(budget) if budget > 0 && budget <= TWELVE_GIB)
+}
+
 /// Whether a piece is cut from the fullest block it fits in, not the first
-/// (`VICTORY_POOL_PACK=1`; off unless asked for): the emptiest blocks are
-/// left to drain, so that they go back whole ([`texture_block`]'s reason).
+/// (`VICTORY_POOL_PACK=1` / `=0`; defaults to on for `<= 12 GiB` VRAM budgets):
+/// the emptiest blocks are left to drain, so that they go back whole
+/// ([`texture_block`]'s reason).
 fn pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_POOL_PACK").ok().as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => default_pack(crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b)),
+    })
 }
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
@@ -106,7 +135,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, shared_budget, shared_used]) if keep && budget > 0 => {
+            let local_ok = u128::from(used) * 100 < u128::from(budget) * 85;
+            let shared_spill = shared_budget > 0
+                && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 45
+                && u128::from(used) * 100 >= u128::from(budget) * 75;
+            if local_ok && !shared_spill { SPARE_KEPT } else { SPARE }
+        }
         _ => SPARE,
     }
 }
@@ -1053,8 +1088,23 @@ mod tests {
     fn empty_blocks_stay_while_the_card_has_room() {
         assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
+        // Heavy non-local spill while local VRAM is >= 75% drops spares to SPARE.
+        assert_eq!(spares(Some([100, 76, 100, 50]), true), SPARE);
+        assert_eq!(spares(Some([100, 74, 100, 50]), true), SPARE_KEPT);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn twelve_gib_cards_use_smaller_packed_blocks() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_texture_block(Some(11 * GIB)), 32 << 20);
+        assert_eq!(default_texture_block(Some(12 * GIB)), 32 << 20);
+        assert_eq!(default_texture_block(Some(16 * GIB)), BLOCK);
+        assert_eq!(default_texture_block(None), BLOCK);
+        assert!(default_pack(Some(11 * GIB)));
+        assert!(!default_pack(Some(16 * GIB)));
+        assert!(!default_pack(None));
     }
 
     #[test]

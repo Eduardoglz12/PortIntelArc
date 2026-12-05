@@ -121,6 +121,7 @@ fn ask(shader: Arc<crate::pipeline::Shader>) {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
             // SAFETY: this thread's own.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            crate::cores::run_in_background("picked-view scanner");
             for shader in asks {
                 let yes = shader.programs().is_none_or(|all| all.iter().any(stores_picked));
                 if yes {

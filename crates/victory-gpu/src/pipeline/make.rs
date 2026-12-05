@@ -577,6 +577,9 @@ fn workers() -> bool {
                         let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    if lowest {
+                        crate::cores::run_in_background("pipeline compiler");
+                    }
                     loop {
                         let p = next(screens_only);
                         p.make();

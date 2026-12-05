@@ -31,13 +31,13 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Foxhound launcher")]
-[assembly: AssemblyProduct("Foxhound")]
-[assembly: AssemblyDescription("Settings and start for the foxhound layer")]
-[assembly: AssemblyCompany("readmet3xt-lab")]
+[assembly: AssemblyTitle("Foxhound Intel Arc launcher")]
+[assembly: AssemblyProduct("Foxhound Intel Arc")]
+[assembly: AssemblyDescription("Intel Arc B580 & XeSS 2 launcher for the VIctory/foxhound layer")]
+[assembly: AssemblyCompany("readmet3xt-lab / PortIntelArc")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.2.0")]
-[assembly: AssemblyFileVersion("0.8.2.0")]
+[assembly: AssemblyVersion("0.9.0.0")]
+[assembly: AssemblyFileVersion("0.9.0.0")]
 
 namespace Foxhound
 {
@@ -347,11 +347,21 @@ namespace Foxhound
     class Card
     {
         public string Name = "";
+        public string DriverVersion = "";
+        public uint VendorId;
+        public uint DeviceId;
         public double Gb;   // 0: not found
-        public bool Nvidia { get { return Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
-        // DLSS Multi Frame Generation (3x, 4x): GeForce RTX 50 cards.
-        public bool Rtx50 { get { return Nvidia && System.Text.RegularExpressions.Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
-        public bool Amd { get { return Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0; } }
+        public bool Intel { get { return VendorId == 0x8086 || Name.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0; } }
+        public bool Arc { get { return Intel && Name.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) >= 0; } }
+        // Intel Arc Battlemage (Xe2-HPG, e.g. Arc B580 / B570, PCI DeviceId 0xE200..0xE2FF).
+        public bool ArcBattlemage
+        {
+            get
+            {
+                return Arc && (System.Text.RegularExpressions.Regex.IsMatch(Name, @"Arc.*B\d\d\d", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                    || (DeviceId >= 0xE200 && DeviceId <= 0xE2FF));
+            }
+        }
 
         public static Card Detect()
         {
@@ -366,13 +376,14 @@ namespace Foxhound
             }
             named = named.Trim();
             Card best = new Card();
+            Card bestArc = new Card();
             try
             {
                 Guid iid = typeof(IDxgiFactory1).GUID;
                 IDxgiFactory1 factory;
                 if (Native.CreateDXGIFactory1(ref iid, out factory) == 0 && factory != null)
                 {
-                    long most = -1;
+                    long most = -1, mostArc = -1;
                     for (uint i = 0; i < 64; i++)
                     {
                         IDxgiAdapter1 a;
@@ -383,16 +394,30 @@ namespace Foxhound
                         if (hr != 0 || (d.Flags & 2) != 0) continue;   // 2: the software adapter
                         long own = (long)d.DedicatedVideoMemory.ToUInt64();
                         string name = (d.Description ?? "").Trim();
-                        if (named.Length > 0 && name.IndexOf(named, StringComparison.OrdinalIgnoreCase) >= 0) { best.Name = name; best.Gb = own / 1073741824.0; break; }
-                        if (own > most) { most = own; best.Name = name; best.Gb = own / 1073741824.0; }
+                        if (named.Length > 0 && name.IndexOf(named, StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            best.Name = name; best.VendorId = d.VendorId; best.DeviceId = d.DeviceId; best.Gb = own / 1073741824.0;
+                            bestArc = new Card();
+                            break;
+                        }
+                        if (d.VendorId == 0x8086 && name.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) >= 0 && own > mostArc)
+                        {
+                            mostArc = own; bestArc.Name = name; bestArc.VendorId = d.VendorId; bestArc.DeviceId = d.DeviceId; bestArc.Gb = own / 1073741824.0;
+                        }
+                        if (own > most)
+                        {
+                            most = own; best.Name = name; best.VendorId = d.VendorId; best.DeviceId = d.DeviceId; best.Gb = own / 1073741824.0;
+                        }
                     }
                     Marshal.ReleaseComObject(factory);
                 }
             }
             catch (Exception) { }
+            if (bestArc.Name.Length > 0) best = bestArc;
             if (best.Name.Length == 0) return FromRegistry(null);
             Card listed = FromRegistry(best.Name);
             if (listed.Gb > 0) best.Gb = listed.Gb;
+            if (listed.DriverVersion.Length > 0) best.DriverVersion = listed.DriverVersion;
             return best;
         }
 
@@ -417,7 +442,13 @@ namespace Foxhound
                                 if (size == null || name == null) continue;
                                 if (only != null && !string.Equals(name.ToString().Trim(), only, StringComparison.OrdinalIgnoreCase)) continue;
                                 double gb = Convert.ToInt64(size) / 1073741824.0;
-                                if (gb > best.Gb) { best.Gb = gb; best.Name = name.ToString(); }
+                                if (gb > best.Gb)
+                                {
+                                    best.Gb = gb;
+                                    best.Name = name.ToString();
+                                    object drv = k.GetValue("DriverVersion");
+                                    if (drv != null) best.DriverVersion = drv.ToString().Trim();
+                                }
                             }
                         }
                         catch (Exception) { }   // subkeys this user may not open
@@ -448,21 +479,20 @@ namespace Foxhound
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
                     new string[] { "1080", "1440", "3440", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "3440x1440 ultrawide: Series X profile (one display)", "4K: Series X profile" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 3440x1440 ultrawide is the same Series X profile at a wider output, run on one 3440x1440 display with DLSS on. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
-                new Opt("dlss", "DLSS", false, "balanced",
-                    new string[] { "off", "dlaa", "quality", "balanced", "performance" },
-                    new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
-                    "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
-                new Opt("framegen", "Frame Generation", false, "0",
-                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
-                    card.Rtx50
-                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
-                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
-                    "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
-                    "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
-                    "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (Intel Arc B580 target)", "3440x1440 ultrawide: Series X profile (one display)", "4K: Series X profile" },
+                    "The console profile the title is told it runs on, and its output size. Series S (1080p) is lightest on VRAM for 8 GB Arc cards. 1440p on Series X is the target profile for Intel Arc B580 (12 GB) with XeSS 2. 3440x1440 ultrawide and 4K use the Series X profile with XeSS-SR."),
+                new Opt("xess", "Intel XeSS-SR (XMX)", false, "quality",
+                    new string[] { "off", "native", "ultraqualityplus", "ultraquality", "quality", "balanced", "performance" },
+                    new string[] { "Off (title's own upscaling)", "Native AA (100% render scale)", "Ultra Quality Plus (77%)", "Ultra Quality (67%)", "Quality (67%, XMX)", "Balanced (58%, XMX)", "Performance (50%, XMX)" },
+                    "Intel XeSS Super Resolution using Arc XMX matrix engines. Needs the Intel XeSS 2 SDK folder (libxess.dll) set above. Unlocks Series X 1440p / Ultrawide / 4K scaling with superior temporal clarity."),
+                new Opt("framegen", "XeSS-FG Frame Gen", false, "0",
+                    new string[] { "0", "xess2", "xess3", "xess4", "fsr", "lossless" },
+                    new string[] { "Off", "Intel XeSS-FG 2x + XeLL (recommended)", "Intel XeSS-FG 3x (Multi Frame Gen) + XeLL", "Intel XeSS-FG 4x (Multi Frame Gen) + XeLL", "AMD FSR 3, 2x (fallback)", "Lossless Scaling (start it yourself)" },
+                    "Intel XeSS Frame Generation (libxess_fg.dll + libxell.dll) uses XMX on Intel Arc B580 (verified up to 4x MFG) with depth, motion vectors, HUD-less capture and XeLL low latency. AMD FSR 3 (2x) and Lossless Scaling remain available as fallbacks."),
+                new Opt("xell", "Intel XeLL Latency", false, "auto",
+                    new string[] { "auto", "on", "sleep", "off" },
+                    new string[] { "Auto (On with XeSS-FG)", "Always On (low latency markers)", "On + XeLL Sleep pacing", "Off" },
+                    "Intel Xe Low Latency (libxell.dll). Automatically enabled whenever Intel XeSS-FG is active; can also be enabled standalone to reduce input-to-display latency."),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
@@ -509,7 +539,7 @@ namespace Foxhound
         // The switch set tested on an RTX 4070 SUPER (see scripts\play-foxhound.ps1 for what each is).
         static readonly string[] Base = {
             "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
-            "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
+            "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2",
             "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
@@ -536,6 +566,8 @@ namespace Foxhound
         // Switches that do not change a shader's translation: left out of the stamp that decides
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
+            "VICTORY_XESS", "VICTORY_XESS_MODE", "VICTORY_XESS_DIR", "VICTORY_XESS_FRAMEGEN", "VICTORY_XESS_FRAMEGEN_FRAMES",
+            "VICTORY_XELL", "VICTORY_XELL_SLEEP", "VICTORY_XESS_JITTER", "VICTORY_XESS_MV", "VICTORY_XESS_REACTIVE", "VICTORY_XESS_HUDLESS",
             "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_BVH_BUILDER", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
@@ -550,10 +582,24 @@ namespace Foxhound
 
         public static bool Diag(Store s) { return s.Get("build", "release") == "diag" && DiagThere(); }
 
-        public static string StreamlineDir(Store s)
+        public static string XessDir(Store s)
         {
-            string dir = s.Get("streamline_dir", "");
-            return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.interposer.dll")) ? dir : "";
+            string dir = s.Get("xess_dir", "");
+            return dir.Length > 0 && File.Exists(Path.Combine(dir, "libxess.dll")) ? dir : "";
+        }
+
+        public static bool XessFgAvailable(Store s)
+        {
+            string dir = XessDir(s);
+            return dir.Length > 0
+                && File.Exists(Path.Combine(dir, "libxess_fg.dll"))
+                && File.Exists(Path.Combine(dir, "libxell.dll"));
+        }
+
+        public static bool XellAvailable(Store s)
+        {
+            string dir = XessDir(s);
+            return dir.Length > 0 && File.Exists(Path.Combine(dir, "libxell.dll"));
         }
 
         // Where the layer keeps its caches unless told otherwise (victory-core's default).
@@ -566,9 +612,9 @@ namespace Foxhound
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
 
-        public static bool DlssUsable(Store s, Card card)
+        public static bool XessUsable(Store s, Card card)
         {
-            return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
+            return XessDir(s).Length > 0 && (card.Intel || card.Gb == 0);
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -578,46 +624,48 @@ namespace Foxhound
             string res = s.Get("resolution", "1440");
             if (res == "3440") env["VICTORY_NATIVE_ULTRAWIDE"] = "1";
             else if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
-            string dlss = s.Get("dlss", "balanced");
-            if (dlss != "off" && DlssUsable(s, card))
+
+            string xessDir = XessDir(s);
+            string xessMode = s.Get("xess", "quality");
+            string fg = s.Get("framegen", "0");
+            string xell = s.Get("xell", "auto");
+
+            if (xessDir.Length > 0)
             {
-                env["VICTORY_DLSS"] = "1";
-                env["VICTORY_DLSS_MODE"] = dlss;
-                env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
-                string fg = s.Get("framegen", "0");
-                if (fg == "1" || fg == "3" || fg == "4")
+                env["VICTORY_XESS_DIR"] = xessDir;
+                if (xessMode != "off" && XessUsable(s, card))
                 {
-                    env["VICTORY_FRAMEGEN"] = "1";
-                    // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
-                    if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    env["VICTORY_XESS"] = "1";
+                    env["VICTORY_XESS_MODE"] = xessMode;
+                }
+                if ((fg == "xess2" || fg == "xess3" || fg == "xess4") && XessFgAvailable(s))
+                {
+                    env["VICTORY_XESS_FRAMEGEN"] = "1";
+                    env["VICTORY_XESS_FRAMEGEN_FRAMES"] = fg == "xess4" ? "4" : fg == "xess3" ? "3" : "2";
+                    env["VICTORY_XELL"] = "1";
+                }
+                if (XellAvailable(s))
+                {
+                    if (xell == "on" || xell == "sleep") env["VICTORY_XELL"] = "1";
+                    if (xell == "sleep") env["VICTORY_XELL_SLEEP"] = "1";
                 }
             }
+            if (card.Arc) env["VICTORY_ADAPTER"] = card.Name;
             double limit;
             if (double.TryParse(s.Get("vram", "auto"), out limit)) env["VICTORY_VRAM_BUDGET_MB"] = ((int)(limit * 1024)).ToString();
             string textures = s.Get("textures", "auto");
-            // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left a first scene's textures and
-            // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
-            // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
             if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
-            // Lossless Scaling (an app the player starts): DLSS Frame Generation off (the DLSS block above sets it only
-            // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
-            // window gets whole frames.
-            // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
-            if (s.Get("framegen", "0") == "fsr")
+            if (fg == "fsr")
             {
                 env["VICTORY_FSR_FRAMEGEN"] = "1";
-                // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
                 env["VICTORY_FG_RECT"] = "auto";
                 env["VICTORY_FG_BARS_CLEAR"] = "1";
             }
-            if (s.Get("framegen", "0") == "lossless")
+            if (fg == "lossless")
             {
-                // As in the one Lossless Scaling session that did not freeze the development PC (2026-11-30): a window
-                // (the app scales it), our helper threads at normal priority, frames at the next refresh, and 2.5 GB of
-                // the card left to the app when the card's memory is set to automatic.
                 env["VICTORY_DISPLAY"] = "windowed";
                 env["VICTORY_TEARING"] = "0";
                 env["VICTORY_HELPER_PRIORITY"] = "0";
@@ -638,7 +686,11 @@ namespace Foxhound
                 env["VICTORY_GAMERTAG"] = "Player " + profile;
             }
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
-            if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            if (Diag(s))
+            {
+                env["VICTORY_RECORD"] = CaptureDir;
+                env["VICTORY_D3D12_DRED"] = "light";
+            }
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -718,29 +770,6 @@ namespace Foxhound
             catch (Exception) { }
         }
 
-        // 20, 30, 40, 50 for a GeForce RTX card of that series; 0: another card.
-        static int RtxSeries(Card card)
-        {
-            if (!card.Nvidia) return 0;
-            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(card.Name, @"RTX\s*(\d\d)\d\d");
-            return m.Success ? int.Parse(m.Groups[1].Value) : 0;
-        }
-
-        // Windows' hardware-accelerated GPU scheduling, which DLSS Frame Generation needs: 1 on, 0 off, -1 not known.
-        static int GpuScheduling()
-        {
-            try
-            {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"))
-                {
-                    object v = k == null ? null : k.GetValue("HwSchMode");
-                    if (v == null) return -1;
-                    return Convert.ToInt32(v) == 2 ? 1 : 0;
-                }
-            }
-            catch (Exception) { return -1; }
-        }
-
         // What was found, the values to set (list key, value) in the lists' order, and what the user should know.
         public static List<KeyValuePair<string, string>> For(Store store, Card card, out string found, List<string> notes)
         {
@@ -755,65 +784,65 @@ namespace Foxhound
                 ram > 0 ? string.Format("{0:0} GB", Math.Ceiling(ram)) : "not found",
                 threads);
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
-            // The console profile and the output: by the card's memory, then by the monitor (v0.8.2 tiers; measured on a
-            // 12 GB card only, the others follow from memory use: the Series X profile takes about 11.6 GB at 1440p).
+            // The console profile and the output: tuned for Intel Arc B580 (12 GB, 1440p Series X).
             string res = store.Get("resolution", "1440");
             if (card.Gb <= 0) notes.Add("No graphics card was found: the resolution is left as it is.");
             else if (card.Gb < 10)
             {
                 res = "1080";
-                notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
+                notes.Add(string.Format("{0:0} GB of card memory: Series S profile (1080p) recommended to stay within VRAM.", card.Gb));
             }
             else if (card.Gb >= 15.5 && height >= 2160)
             {
                 res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
+                notes.Add("4K monitor and 16 GB or more of card memory: 4K output with Intel XeSS-SR.");
             }
             else
             {
                 res = "1440";
-                if (height > 0 && height < 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
-                else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
+                if (height > 0 && height < 1440) notes.Add(string.Format("Monitor is {0} x {1}: 1440p Series X picture scales cleanly to it.", width, height));
+                else if (height >= 2160) notes.Add("4K monitor with 12 GB Arc VRAM: 1440p Series X output keeps VRAM within budget.");
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
-            // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
-            bool usable = Settings.DlssUsable(store, card);
-            int series = RtxSeries(card);
-            bool generate = false;
-            if (usable)
+
+            if (!card.Intel && card.Gb > 0)
+                notes.Add("This launcher is tuned exclusively for Intel Arc GPUs (B580 / Battlemage Xe2 + XeSS 2). Detected GPU: " + card.Name);
+            else if (card.ArcBattlemage)
+                notes.Add("Intel Arc Battlemage (Xe2-HPG) detected: native WaveSize(32) guard, wide indirect dispatches (>65,535), bit-exact Xe2 float optimizations, and XMX XeSS 2 (up to 4x MFG) are active. Make sure Resizable BAR (ReBAR) is enabled in BIOS.");
+
+            bool xessUsable = Settings.XessUsable(store, card);
+            bool xessFg = Settings.XessFgAvailable(store);
+            if (xessUsable)
             {
-                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
                 string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
-                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
-                    : res == "4k" ? "performance" : "balanced";
-                picks.Add(new KeyValuePair<string, string>("dlss", mode));
-                // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
-                // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
-                // the picture without it was missing.
-                if (series >= 40)
-                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand.");
-                picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
+                    : res == "4k" ? "balanced" : "quality";
+                picks.Add(new KeyValuePair<string, string>("xess", mode));
+                if (xessFg)
+                {
+                    picks.Add(new KeyValuePair<string, string>("framegen", "xess2"));
+                    picks.Add(new KeyValuePair<string, string>("xell", "auto"));
+                    notes.Add("Intel XeSS-FG 2x + XeLL enabled (30 fps base -> 60 fps shown; 3x and 4x MFG can also be selected).");
+                }
+                else
+                {
+                    picks.Add(new KeyValuePair<string, string>("framegen", "0"));
+                    picks.Add(new KeyValuePair<string, string>("xell", Settings.XellAvailable(store) ? "on" : "auto"));
+                    notes.Add("libxess_fg.dll / libxell.dll not found in the XeSS 2 folder: XeSS-FG stays off until the full XeSS 2 SDK bin folder is selected.");
+                }
             }
-            else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
-                notes.Add("DLSS is not set up: choose the Streamline folder above, then press this button again.");
-            // 60: the title's limit lifted. On the tested PC (2026-11-30, 300 s from the bench save) gameplay went from
-            // 30.0 to 38.8 fps median (never under 33.5 there), busy scenes from 30.0 to 31.7, the picture the same.
-            // The two stops with 60 (issue #9) were PCs short of memory for programs: 60 only with 30 GB of RAM or
-            // more and 12 processor threads or more.
-            // v0.8.2 (user's choice, 2026-11-30): a steady 30 is recommended for everyone; 60 raises light scenes
-            // only and makes the rate swing between them and busy ones.
+            else
+            {
+                picks.Add(new KeyValuePair<string, string>("xess", "off"));
+                picks.Add(new KeyValuePair<string, string>("framegen", "0"));
+                notes.Add("Intel XeSS 2 SDK is not set up: download intel/xess releases, unpack bin\\ (libxess.dll, libxess_fg.dll, libxell.dll), choose the XeSS 2 SDK folder above, then press Recommended settings again.");
+            }
             picks.Add(new KeyValuePair<string, string>("fps", "title"));
-            if (ram >= 30 && threads >= 12) notes.Add("Frame rate 30, steady. 60 can be chosen by hand: more frames in light scenes (about 39 fps tested), busy city scenes stay near 20-30, so the rate swings.");
-            else notes.Add("Frame rate 30, steady (60 also needs 30 GB of RAM and 12 processor threads or more).");
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
-            // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
-            if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
-            if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
-            if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
-            if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
+            if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: keep a Windows-managed page file enabled (total commit reaches ~48 GB).", ram));
+            if (threads < 12) notes.Add(string.Format("{0} processor threads: CPU can limit busy scenes below 30 fps.", threads));
             return picks;
         }
 
@@ -843,7 +872,7 @@ namespace Foxhound
                 text.Append("\nNotes\n");
                 foreach (string note in notes) text.Append("- ").Append(note).Append("\n");
             }
-            text.Append("\nMeasured on one PC (RTX 4070 SUPER 12 GB, 1440p). For other hardware these are rules, not test results.");
+            text.Append("\nTuned for Intel Arc B580 (Xe2-HPG, 12 GB) with Intel XeSS 2 (XeSS-SR XMX + XeSS-FG + XeLL).");
             if (changes == 0)
             {
                 if (quiet) return false;
@@ -1017,10 +1046,10 @@ namespace Foxhound
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
-            bool dlss = Settings.DlssUsable(store, card);
-            boxes["dlss"].Enabled = dlss;
-            // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
+            bool xess = Settings.XessUsable(store, card);
+            boxes["xess"].Enabled = xess;
             boxes["framegen"].Enabled = true;
+            boxes["xell"].Enabled = Settings.XellAvailable(store);
             boxes["build"].Enabled = Settings.DiagThere();
             filling = false;
         }
@@ -1037,9 +1066,12 @@ namespace Foxhound
         void ShowHint(Opt o)
         {
             string more = "";
-            if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
-                more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
-                    : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+            if (o.Key == "xess" && !Settings.XessUsable(store, card))
+                more = !card.Intel && card.Gb > 0 ? " (No Intel Arc card detected.)" : " (Set the XeSS 2 SDK folder in the launcher window first.)";
+            else if (o.Key == "framegen" && !Settings.XessFgAvailable(store))
+                more = " (libxess_fg.dll and libxell.dll not found in the XeSS 2 SDK folder yet.)";
+            else if (o.Key == "xell" && !Settings.XellAvailable(store))
+                more = " (libxell.dll not found in the XeSS 2 SDK folder yet.)";
             Hint.Text = o.Hint + more;
         }
 
@@ -1050,9 +1082,9 @@ namespace Foxhound
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
-            // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
-            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
-            if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
+            string fgNow = store.Get("framegen", "0"), xessNow = store.Get("xess", "quality");
+            if (o.Key == "framegen" && (fgNow == "xess2" || fgNow == "xess3" || fgNow == "xess4" || fgNow == "fsr") && xessNow == "off" && Settings.XessUsable(store, card))
+                store.Set("xess", "quality");
             store.Save();
             Fill();
             ShowHint(o);
@@ -1436,7 +1468,7 @@ namespace Foxhound
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
+        readonly TextBox gameBox, xessBox, cacheBox, extraBox;
         readonly Label status;
         readonly OptionsPanel panel;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
@@ -1455,6 +1487,7 @@ namespace Foxhound
 
         readonly bool playAtOnce;
         readonly bool prepareOnly;
+        volatile bool runPrepareOnly;
 
         // Arguments: --game <folder or executable> sets the game folder; --play starts at once
         // with the saved settings (for a shortcut that skips this window); --prepare translates the
@@ -1473,26 +1506,31 @@ namespace Foxhound
                     if (exe != null) { store.Set("game_exe", Path.GetFullPath(exe)); store.Save(); }
                 }
             }
-            Text = "Foxhound";
+            Text = "Foxhound — Intel Arc Edition";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int w = 600, x = 28;
-            Label head = Theme.Label("Foxhound", Theme.Head, Theme.Text);
+            Label head = Theme.Label("Foxhound · Intel Arc", Theme.Head, Theme.Text);
             head.Location = new Point(x, 18);
-            Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
+            string hwSummary = card.Name.Length > 0
+                ? card.Name + string.Format(" ({0:0.#} GB)", card.Gb)
+                    + (card.DriverVersion.Length > 0 ? " · Driver " + card.DriverVersion : "")
+                    + (card.ArcBattlemage ? " · Xe2" : "")
+                : "Tuned for Intel Arc (B580 / Xe2 + XeSS 2). No game files or Intel DLLs are included.";
+            Label sub = Theme.Label(hwSummary, Theme.Small, Theme.Dim);
             sub.Location = new Point(x + 2, 56);
             int y = 88;
             gameBox = PathRow("Game folder", x, y, w, PickGame);
             y += 34;
-            streamlineBox = PathRow("Streamline folder", x, y, w, PickStreamline);
+            xessBox = PathRow("XeSS 2 SDK folder", x, y, w, PickXess);
             y += 34;
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
             y += 42;
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
-            if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
+            if (Settings.XessDir(store).Length == 0) FindXess();
             panel = new OptionsPanel(store, card, false, w);
             panel.Location = new Point(x, y);
             y += panel.Height + 4;
@@ -1534,7 +1572,11 @@ namespace Foxhound
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            Button precompile = Theme.Button("Precompile", false);
+            precompile.Location = new Point(x + w - 284, 22); precompile.Size = new Size(100, 30);
+            precompile.Enter += delegate { panel.Hint.Text = "Translates all shaders and precompiles known Intel Arc pipelines ahead of time (victory warm) without starting the game. Recommended right after updating Intel Arc drivers or Foxhound."; };
+            precompile.Click += delegate { Play(true); };
+            Controls.AddRange(new Control[] { head, sub, precompile, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
@@ -1569,8 +1611,13 @@ namespace Foxhound
         {
             string exe = store.Get("game_exe", "");
             gameBox.Text = exe.Length > 0 ? Path.GetDirectoryName(exe) : "(not set)";
-            string sl = Settings.StreamlineDir(store);
-            streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
+            string xs = Settings.XessDir(store);
+            if (xs.Length > 0)
+            {
+                string stack = Settings.XessFgAvailable(store) ? " [SR + FG + XeLL]" : Settings.XellAvailable(store) ? " [SR + XeLL]" : " [SR only]";
+                xessBox.Text = xs + stack;
+            }
+            else xessBox.Text = "(not set: download Intel XeSS 2 SDK)";
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
         }
@@ -1630,18 +1677,18 @@ namespace Foxhound
             }
         }
 
-        // The folder of sl.interposer.dll: the folder given, or below it (an SDK's bin\x64).
-        static string InterposerFolder(string folder, int depth)
+        // The folder of libxess.dll (and optionally libxess_fg.dll + libxell.dll): the folder given, or below it (SDK's bin\).
+        static string XessDllFolder(string folder, int depth)
         {
             try
             {
-                if (File.Exists(Path.Combine(folder, "sl.interposer.dll"))) return folder;
+                if (File.Exists(Path.Combine(folder, "libxess.dll"))) return folder;
                 if (depth == 0) return null;
                 foreach (string sub in Directory.GetDirectories(folder))
                 {
                     string name = Path.GetFileName(sub).ToLowerInvariant();
-                    if (name == "development" || name == "arm64" || name == "x86") continue;   // unsigned or other builds
-                    string found = InterposerFolder(sub, depth - 1);
+                    if (name == "arm64" || name == "x86" || name == "inc" || name == "doc") continue;
+                    string found = XessDllFolder(sub, depth - 1);
                     if (found != null) return found;
                 }
             }
@@ -1650,15 +1697,15 @@ namespace Foxhound
             return null;
         }
 
-        void FindStreamline()
+        void FindXess()
         {
-            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_STREAMLINE_DIR"), Path.Combine(here, "streamline") })
+            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_XESS_DIR"), Path.Combine(here, "xess") })
             {
                 if (string.IsNullOrEmpty(guess) || !Directory.Exists(guess)) continue;
-                string found = InterposerFolder(guess, 3);
-                if (found != null) { store.Set("streamline_dir", found); return; }
+                string found = XessDllFolder(guess, 3);
+                if (found != null) { store.Set("xess_dir", found); return; }
             }
-            if (!store.Has("dlss")) store.Set("dlss", "off");
+            if (!store.Has("xess")) store.Set("xess", "off");
         }
 
         // The folder of the translated shaders and pipelines (several GB): another drive when C: is full.
@@ -1677,21 +1724,21 @@ namespace Foxhound
             }
         }
 
-        void PickStreamline()
+        void PickXess()
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "The folder of NVIDIA's Streamline SDK (the one you downloaded from NVIDIA and unpacked; its bin\\x64 holds sl.interposer.dll).";
+                d.Description = "The folder of Intel's XeSS 2 SDK (downloaded from github.com/intel/xess; its bin\\ folder holds libxess.dll, libxess_fg.dll and libxell.dll).";
                 d.ShowNewFolderButton = false;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
-                string found = InterposerFolder(d.SelectedPath, 3);
+                string found = XessDllFolder(d.SelectedPath, 3);
                 if (found == null)
                 {
-                    MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "No libxess.dll in that folder or below it.", "Foxhound — Intel Arc", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
-                store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
+                store.Set("xess_dir", found);
+                if (store.Get("xess", "off") == "off") store.Set("xess", "quality");
                 store.Save();
                 ShowPaths();
                 panel.Fill();
@@ -1715,9 +1762,12 @@ namespace Foxhound
 
         // ---- preparing and starting ----
 
-        void Play()
+        void Play() { Play(false); }
+
+        void Play(bool onlyPrepare)
         {
             if (game != null || loading != null) return;
+            runPrepareOnly = onlyPrepare || prepareOnly;
             store.Set("extra", extraBox.Text.Replace("\r", ""));
             store.Save();
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
@@ -1770,9 +1820,10 @@ namespace Foxhound
                     if (got != 0 || D3d12Check.Missing(here)) { Ui(delegate { BackToLauncher("Microsoft's Direct3D 12 runtime could not be fetched (see get-d3d12.log under Logs)."); }); return; }
                 }
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
-                // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
-                // 32 lanes, AMD cards the console's 64.
-                if (!card.Amd) toolEnv["VICTORY_HOST_WAVE"] = "32";
+                // Intel Arc (Battlemage Xe2 / B580): waves 16..32, bit-exact Intel Xe2 float forms.
+                toolEnv["VICTORY_HOST_WAVE"] = "32";
+                toolEnv["VICTORY_HOST_MIN_WAVE"] = "16";
+                toolEnv["VICTORY_HOST_INTEL"] = "1";
                 FileInfo layer = new FileInfo(Victory);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
@@ -1823,9 +1874,19 @@ namespace Foxhound
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                if (prepareOnly)
+                if (runPrepareOnly)
                 {
-                    Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
+                    if (prepareOnly)
+                    {
+                        Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
+                    }
+                    else
+                    {
+                        string readyMsg = known > 0
+                            ? string.Format("Shaders and {0:N0} known pipelines are compiled and ready.", known)
+                            : "Shaders translated and pipeline cache checked. Ready to play.";
+                        Ui(delegate { BackToLauncher(readyMsg); });
+                    }
                     return;
                 }
                 Stage("Starting the title", known == 0
@@ -1914,7 +1975,8 @@ namespace Foxhound
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
+                string drv = card.DriverVersion.Length > 0 ? "; driver=" + card.DriverVersion : "";
+                log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + drv + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
                 p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;

@@ -88,6 +88,8 @@ pub struct Asked {
     /// title's own FidelityFX upscales, made for the Series S sizes only: FSR 3 frame generation,
     /// which needs that upscaling, runs on Series X with DLSS only.
     pub series_s: bool,
+    /// Intel XeSS 2 (`VICTORY_XESS=1`, `VICTORY_XESS_FRAMEGEN=1`, `VICTORY_XELL=1`).
+    pub xess: xess::Asked,
 }
 
 impl Asked {
@@ -95,12 +97,14 @@ impl Asked {
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
+        let xess = xess::Asked::from_env()?;
         let framegen = on("VICTORY_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
         let mode = match var("VICTORY_DLSS_MODE") {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
-                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
+                format!("VICTORY_DLSS_MODE={name}: not one of dlaa, ultraqualityplus, ultraquality, quality, balanced, performance, ultraperformance")
             })?,
+            None if xess.sr || xess.fg => xess.mode,
             // Frame generation alone keeps the scene at the output's size.
             None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") => Mode::Dlaa,
             None => Mode::Quality,
@@ -125,6 +129,7 @@ impl Asked {
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: crate::console::current() == crate::console::Console::SeriesS,
+            xess,
         })
     }
 
@@ -142,6 +147,8 @@ pub struct Available {
     /// AMD's DLLs for FSR 3 frame generation are in (it runs if DLSS Frame
     /// Generation does not).
     pub fsr_framegen: bool,
+    /// Intel XeSS 2 (XeSS-SR, XeSS-FG, XeLL).
+    pub xess: xess::Available,
 }
 
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
@@ -192,6 +199,7 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+pub mod xess;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -393,12 +401,14 @@ fn mark_title(slot: usize, marker: u32, frame: u32) -> bool {
 /// The title's frame begins: its simulation does, for its next present
 /// (`presented`: the presents so far).
 pub(crate) fn title_frame_begins(presented: u64) {
+    xess::title_frame_begins(presented);
     mark_title(M_SIMULATION_START, abi::SIMULATION_START, presented.wrapping_add(1) as u32);
 }
 
 /// The title submits lists: at the first since its last present its
 /// simulation ends and the frame's render submission begins.
 pub(crate) fn title_submits(presented: u64) {
+    xess::title_submits(presented);
     let frame = presented.wrapping_add(1) as u32;
     if marked(M_RENDER_SUBMIT_START, frame) {
         return;
@@ -412,6 +422,7 @@ pub(crate) fn title_submits(presented: u64) {
 
 /// The title presents frame `frame`: its render submission ends.
 pub(crate) fn title_presents(frame: u64) {
+    xess::title_presents(frame);
     let frame = frame as u32;
     if marked(M_RENDER_SUBMIT_START, frame) {
         mark_title(M_RENDER_SUBMIT_END, abi::RENDER_SUBMIT_END, frame);
@@ -442,6 +453,7 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
 pub fn init(asked: &Asked) -> Available {
+    let xess = xess::init(&asked.xess);
     let available = if !asked.any() {
         Available::default()
     } else {
@@ -456,17 +468,17 @@ pub fn init(asked: &Asked) -> Available {
             }
         }
     };
-    // FSR 3 frame generation needs the title's upscaling to run: on Series X that is DLSS's (the
-    // title's own FidelityFX takes the Series S sizes only). DLAA is no upscaling of the title's
-    // (VIctory-NVIDIA 2c28b27d): the scene at the output's size gives no upscale to take inputs from.
-    let fsr_needs_dlss = asked.fsr_framegen && !asked.series_s && (!available.dlss || asked.mode == Mode::Dlaa);
-    if fsr_needs_dlss {
+    // FSR 3 frame generation needs an upscaling pass to run: on Series X that is
+    // DLSS or Intel XeSS-SR (the title's own FidelityFX takes Series S sizes only).
+    let ext_upscaler = available.dlss || xess.sr;
+    let fsr_needs_upscaler = asked.fsr_framegen && !asked.series_s && (!ext_upscaler || asked.mode == Mode::Dlaa);
+    if fsr_needs_upscaler {
         tracing::warn!(
-            "FSR 3 frame generation stays off: on Series X it needs DLSS upscaling (Quality, Balanced or Performance, not DLAA), which is off or did not start"
+            "FSR 3 frame generation stays off: on Series X it needs XeSS or DLSS upscaling (Quality, Balanced or Performance, not Native/DLAA), which is off or did not start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && !fsr_needs_dlss && fsr::init(&asked.fidelityfx_dir);
-    Available { fsr_framegen, ..available }
+    let fsr_framegen = asked.fsr_framegen && !xess.fg && !fsr_needs_upscaler && fsr::init(&asked.fidelityfx_dir);
+    Available { fsr_framegen, xess, ..available }
 }
 
 fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
@@ -553,7 +565,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         "Streamline loaded (manual hooking, no downloads)"
     );
     let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen, fsr_framegen: false })
+    Ok(Available { dlss, framegen, fsr_framegen: false, xess: xess::Available::default() })
 }
 
 /// Logs whether a feature is supported, with its requirements; whether it is.
@@ -714,23 +726,23 @@ fn load(path: &Path) -> Result<Sl, String> {
     })
 }
 
-/// Whether the title's FidelityFX calls are to be served (DLSS or frame
+/// Whether the title's FidelityFX calls are to be served (XeSS, DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    xess::serving() || PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
 
-/// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
-/// and Streamline loaded).
+/// Whether an external upscaler (Intel XeSS-SR or NVIDIA DLSS) is to take the
+/// title's upscale dispatches.
 pub fn upscaling() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss)
+    xess::upscaling() || PLAN.get().is_some_and(|p| p.dlss)
 }
 
-/// The host device is made: Streamline is given it (`slSetD3DDevice`), the
-/// feature functions are fetched, and, for frame generation, the direct
-/// queue is made through Streamline's device proxy. The native queue to use
-/// for everything, if it was made here.
+/// The host device is made: initializes Intel XeSS 2 (XeSS-SR, XeSS-FG, XeLL)
+/// and/or NVIDIA Streamline (`slSetD3DDevice`). Returns a proxied direct queue
+/// if Streamline DLSS-FG created one.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    xess::device_made(device);
     let plan = PLAN.get()?;
     let sl = SL.get()?;
     // SAFETY: the native device.
@@ -939,14 +951,16 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
     let plan = PLAN.get();
-    let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
-    // (FSR 3 frame generation reads the same inputs at the present.)
-    let framegen = plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
-    if !dlss && !framegen {
-        return Taken::No(if plan.is_none() {
-            "Streamline is not loaded"
+    let xess_sr = xess::sr_ready();
+    let dlss = !xess_sr && plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
+    let ext_upscale = xess_sr || dlss;
+    // (XeSS-FG and FSR 3 frame generation read the same inputs at the present.)
+    let framegen = xess::fg_noting() || plan.is_some_and(|p| p.framegen) && FG_READY.load(Acquire) || fsr::noting();
+    if !ext_upscale && !framegen {
+        return Taken::No(if plan.is_none() && !xess::serving() {
+            "no external upscaler (XeSS / Streamline) is loaded"
         } else {
-            "Streamline has no device yet, or its features did not start"
+            "upscaler has no device yet, or its features did not start"
         });
     }
     if [COLOUR, DEPTH, MOTION, OUTPUT].iter().any(|&i| up.resources[i].0.is_null()) {
@@ -955,7 +969,7 @@ pub fn upscale(up: &Upscale) -> Taken {
     if up.camera.render.contains(&0) || up.camera.output.contains(&0) {
         return Taken::No("an empty render or output size");
     }
-    if dlss && let Err(why) = validate(up) {
+    if ext_upscale && let Err(why) = validate(up) {
         return Taken::No(why);
     }
     let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
@@ -966,13 +980,17 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen {
                 note(host, &up, id);
             }
-            dlss && evaluate(host, &up, id)
+            if xess_sr {
+                xess::evaluate(host, &up, id)
+            } else {
+                dlss && evaluate(host, &up, id)
+            }
         }),
     );
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
-    if dlss { Taken::Dlss } else { Taken::Noted }
+    if ext_upscale { Taken::Dlss } else { Taken::Noted }
 }
 
 /// The title's own upscaling ran for this reason.
@@ -1326,6 +1344,10 @@ pub(crate) fn hudless_wanted() -> bool {
     HUDLESS_WANTED.load(Relaxed)
 }
 
+pub(crate) fn set_hudless_wanted(on: bool) {
+    HUDLESS_WANTED.store(on, Release);
+}
+
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);
 
 /// The host textures of the last presents (their addresses): the textures
@@ -1535,13 +1557,16 @@ pub(crate) struct Planes<'a> {
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
+    xess_frame: Option<u32>,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
-/// generation, the frame's latency markers, constants and tags, and whether
-/// frame generation runs on it (it does when an upscaling was submitted
-/// since the last present).
+/// generation (Intel XeSS-FG + XeLL or NVIDIA DLSS-FG), sets the frame's
+/// latency markers, constants and tags.
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presenting> {
+    if let Some(xess_frame) = xess::present_begins(frame, &planes) {
+        return Some(Presenting { token: std::ptr::null_mut(), frame: frame as u32, xess_frame: Some(xess_frame) });
+    }
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
@@ -1719,7 +1744,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token, frame, xess_frame: None })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -1744,13 +1769,16 @@ fn spent(slot: usize, since: std::time::Instant) {
 
 /// When the present call of a frame [`present_begins`] began begins: `None`
 /// without frame generation (nothing is timed then).
-pub(crate) fn present_called(presenting: &Option<Presenting>) -> Option<std::time::Instant> {
-    presenting.is_some().then(std::time::Instant::now)
+pub(crate) fn present_called(presenting: &Option<Presenting>) -> Option<(std::time::Instant, Option<u32>)> {
+    let p = presenting.as_ref()?;
+    xess::present_called(p.xess_frame);
+    Some((std::time::Instant::now(), p.xess_frame))
 }
 
 /// The present call that began at `called` returned.
-pub(crate) fn present_returned(called: Option<std::time::Instant>) {
-    if let Some(called) = called {
+pub(crate) fn present_returned(called: Option<(std::time::Instant, Option<u32>)>) {
+    if let Some((called, xess_frame)) = called {
+        xess::present_returned(xess_frame);
         let took = called.elapsed().as_micros() as u64;
         TIMES[T_PRESENT].fetch_add(took, Relaxed);
         TIMES[T_PRESENT_LONGEST].fetch_max(took, Relaxed);
@@ -1766,7 +1794,11 @@ unsafe extern "C" fn present_error(error: *const i32) {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+    let Some(Presenting { token, frame, xess_frame }) = presenting else { return };
+    if xess_frame.is_some() {
+        xess::present_ends(xess_frame);
+        return;
+    }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
@@ -1814,6 +1846,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {
+    xess::resizing();
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return;
     }
@@ -1858,14 +1891,16 @@ fn shut_down() -> Option<String> {
     if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
-    let (sl, host) = (SL.get()?, crate::host::host()?);
+    let (sl, host) = (SL.get(), crate::host::host()?);
     resizing();
     host.drop_presenter();
+    xess::shutdown();
     for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
     lock(&HUD_SUBMITTED).clear();
+    let sl = sl?;
     // SAFETY: initialised; nothing of it is in use or called from here on.
     let code = unsafe { (sl.shutdown)() };
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))

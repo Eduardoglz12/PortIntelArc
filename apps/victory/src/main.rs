@@ -236,6 +236,13 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
+            // `VICTORY_HOST_MIN_WAVE=16`: translate as for Intel Arc (Xe2 SIMD16..32)
+            if let Some(n) = std::env::var("VICTORY_HOST_MIN_WAVE").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_host_min_wave(n);
+            }
+            if std::env::var_os("VICTORY_HOST_INTEL").is_some_and(|v| v == "1") {
+                victory_shader::emit::set_host_intel(true);
+            }
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs);
             }

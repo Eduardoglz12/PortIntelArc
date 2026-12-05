@@ -34,7 +34,7 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
-const RTV_RING: u32 = 1024;
+const RTV_RING: u32 = 4096;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
@@ -57,6 +57,11 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Auto-reset event registered with
+    /// `IDXGIAdapter3::RegisterVideoMemoryBudgetChangeNotificationEvent`, so
+    /// [`sweep`] wakes immediately on a WDDM budget change instead of waiting
+    /// up to a second.
+    budget_event: Option<(HANDLE, u32)>,
     /// Whether that adapter is a software one (WARP or the basic render
     /// driver), which may advertise a feature it does not enforce.
     pub(crate) software: bool,
@@ -203,14 +208,16 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
     const NORMAL_MS: u64 = 5_000;
     const MODERATE_MS: u64 = 2_500;
     const HIGH_MS: u64 = 1_000;
-    let Some([budget, used, ..]) = video_memory else {
+    let Some([budget, used, shared_budget, shared_used]) = video_memory else {
         return NORMAL_MS;
     };
     if budget == 0 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    let shared_pressure =
+        shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 45;
+    if used_pct >= 85 || (shared_pressure && used_pct >= 75) {
         HIGH_MS
     } else if used_pct >= 75 {
         MODERATE_MS
@@ -448,7 +455,11 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let budget_moved = host().is_some_and(Host::budget_changed);
+    if budget_moved {
+        tracing::info!(frame = crate::frame::current(), "DXGI video memory budget change notification fired; running immediate VRAM sweep");
+        LAST.store(now, Ordering::Relaxed);
+    } else if now < last + 1000
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -772,10 +783,15 @@ pub(crate) fn removal_context() -> String {
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static SAID: Mutex<bool> = Mutex::new(false);
+    if !(trail_on() || dred_any()) {
         return;
     }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said {
+        return;
+    }
+    *said = true;
     tracing::error!("when the host device went: {}", removal_context());
     if dred_any() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
@@ -1145,19 +1161,25 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
         }
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
+        // the widest and narrowest waves the GPU runs:
+        // - max 32 (NVIDIA, Intel Arc): console wave64 compute programs whose
+        //   cross-lane code stays in 32-lane halves translate for waves of 32
+        // - min < 32 (Intel Arc: 16 on Battlemage Xe2, 8 on Alchemist): compute
+        //   and mesh shaders using wave ops declare WaveSize(32) so IGC does not
+        //   silently pick SIMD16.
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
+            victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let vendor = crate::indirect::vendor(&device);
             victory_shader::emit::set_host_rdna(vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
             victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
+            victory_shader::emit::set_host_intel(vendor == Some(0x8086));
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -1191,6 +1213,60 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let budget_event = if std::env::var_os("VICTORY_VRAM_BUDGET_EVENT").is_none_or(|v| v != "0")
+            && let Some(ref adapter) = adapter
+            && let Ok(ev) = CreateEventW(None, false, false, None)
+        {
+            match adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(ev) {
+                Ok(cookie) => Some((ev, cookie)),
+                Err(e) => {
+                    let _ = windows::Win32::Foundation::CloseHandle(ev);
+                    tracing::debug!(error = %e, "RegisterVideoMemoryBudgetChangeNotificationEvent unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if !software {
+            let mut opts16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            let has_opts16 = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut opts16).cast(),
+                    size_of_val(&opts16) as u32,
+                )
+                .is_ok();
+            let rebar_gpu_upload_heap = has_opts16 && opts16.GPUUploadHeapSupported.as_bool();
+            let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            let uma = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut arch).cast(),
+                    size_of_val(&arch) as u32,
+                )
+                .is_ok()
+                && arch.UMA.as_bool();
+            let (vendor, device_id, vram_mb) = adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .map_or((0, 0, 0), |d| (d.VendorId, d.DeviceId, (d.DedicatedVideoMemory as u64) >> 20));
+            tracing::info!(
+                vendor = format_args!("{vendor:#06x}"),
+                device_id = format_args!("{device_id:#06x}"),
+                vram_mb,
+                uma,
+                rebar_gpu_upload_heap,
+                budget_notifications = budget_event.is_some(),
+                "host GPU hardware capabilities"
+            );
+            if vendor == 0x8086 && !uma && has_opts16 && !rebar_gpu_upload_heap {
+                tracing::warn!(
+                    "Intel Arc discrete GPU detected without Resizable BAR (GPUUploadHeapSupported=false); \
+                     enable Resizable BAR / Above 4G Decoding in BIOS for full VRAM bandwidth and stability"
+                );
+            }
+        }
         tracing::info!(software, "host D3D12 device ready");
         Ok(Host {
             device,
@@ -1207,6 +1283,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            budget_event,
             software,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
@@ -1216,6 +1293,16 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Whether Windows signaled a DXGI video-memory budget change since the
+    /// last check (auto-reset event; non-blocking).
+    pub(crate) fn budget_changed(&self) -> bool {
+        let Some((ev, _)) = self.budget_event else {
+            return false;
+        };
+        // SAFETY: `ev` is an auto-reset event owned by the static `Host`.
+        unsafe { WaitForSingleObject(ev, 0) == windows::Win32::Foundation::WAIT_OBJECT_0 }
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1451,6 +1538,14 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
+    /// Pre-list alias copies (`from` -> `through` -> `to`) deferred to
+    /// `prelude` so `CopyTextureRegion` runs on a clean list before 3D /
+    /// `DispatchMesh` work starts.
+    prelude_aliases: Mutex<Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::texture::Through>,
+    )>>,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -1653,9 +1748,11 @@ float plane(float4 p : SV_Position) : SV_Depth {
 "#;
 
 /// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+/// Sized generously (16384) because `intel_depth_twin_pass` draws single-plane
+/// depth twins (including multi-mip/multi-slice shadow maps) through this ring
+/// on Intel Arc, and descriptors must stay untouched until all in-flight lists
+/// complete.
+const PLANE_VIEWS: u32 = 16384;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -1756,7 +1853,26 @@ fn composer_aside_on() -> bool {
     *ON.get_or_init(|| match std::env::var("VICTORY_COMPOSER_ASIDE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v.trim() == "1"),
+        _ => {
+            std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+                || crate::streamline::xess::fg_asked_from_env()
+        }
+    })
+}
+
+/// On Intel Arc (Xe2-HPG), `CopyResource` directly from a colour UAV twin into
+/// a single-plane depth-stencil texture (`R16_TYPELESS` / `R32_TYPELESS`)
+/// mid-list after `DispatchMesh` + `Dispatch` triggers `DXGI_ERROR_DEVICE_HUNG`
+/// (`0x887A0006`). Drawing the colour twin into the depth texture via
+/// [`record_plane_pass`] keeps HiZ coherent and avoids `CopyResource` entirely
+/// (`VICTORY_INTEL_DEPTH_TWIN_PASS=0` restores `CopyResource`).
+fn intel_depth_twin_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var("VICTORY_INTEL_DEPTH_TWIN_PASS").is_ok_and(|v| v.trim() == "0") {
+            return false;
+        }
+        host().is_some_and(|h| crate::indirect::intel(&h.device))
     })
 }
 
@@ -1904,11 +2020,14 @@ fn record_plane_pass(
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
     // typeless one floats, read as R32_FLOAT (41). The depth view names
-    // the depth-stencil format of the texture's family (44: 45, 19: 20).
+    // the depth-stencil format of the texture's family (44: 45, 19: 20,
+    // 53: 55 D16_UNORM, 39: 40 D32_FLOAT).
     let steps = twin.Format.0 == 53;
     let format = DXGI_FORMAT(match of.Format.0 {
         44 => 45,
         19 => 20,
+        53 => 55,
+        39 => 40,
         typed => typed,
     });
     let Some((root, pipeline)) = pass.pipeline(steps, format) else {
@@ -1992,10 +2111,13 @@ fn record_plane_pass(
 /// alone, through the twin's buffer.
 fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
+    host_list: Option<&HostList>,
     depth: &ID3D12Resource,
     twin: &crate::resource::Twin,
     colour: bool,
 ) {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = host_list;
     let (from, to) = if colour {
         (depth, &twin.colour.texture)
     } else {
@@ -2048,13 +2170,25 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(through) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
+    // The depth texture's stencil plane and its R8_TYPELESS (60) colour twin
+    // share the same 8-bpp byte layout (Offset and RowPitch) in `through`, but
+    // D3D12 requires each CopyTextureRegion's PlacedFootprint.Format to match
+    // the texture's format family (R8_TYPELESS for the twin, stencil format for
+    // the depth resource). Intel Arc Xe2 hangs if a stencil footprint format is
+    // passed against an R8_TYPELESS texture.
+    let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, is_colour_twin: bool| {
+        let mut fp = *row;
+        if is_colour_twin {
+            fp.Footprint.Format = DXGI_FORMAT(60);
+        }
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(through) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: fp,
+            },
+        }
     };
     let (common, source, dest) = (
         D3D12_RESOURCE_STATE_COMMON,
@@ -2067,12 +2201,40 @@ fn record_twin_copy(
         list.ResourceBarrier(&[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            #[cfg(feature = "diagnostics")]
+            if let Some(hl) = host_list {
+                hl.note_op(|| {
+                    format!(
+                        "twin stencil copy part1 ({}) {}x{} f{} sub {index} pitch {} fmt {}",
+                        if colour { "depth->buf" } else { "twin->buf" },
+                        of.Width,
+                        of.Height,
+                        of.Format.0,
+                        row.Footprint.RowPitch,
+                        row.Footprint.Format.0
+                    )
+                });
+            }
+            list.CopyTextureRegion(&placed(row, !colour), 0, 0, 0, &subresource(from, index), None);
         }
         list.ResourceBarrier(&[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            #[cfg(feature = "diagnostics")]
+            if let Some(hl) = host_list {
+                hl.note_op(|| {
+                    format!(
+                        "twin stencil copy part2 ({}) {}x{} f{} sub {index} pitch {} fmt {}",
+                        if colour { "buf->twin" } else { "buf->depth" },
+                        of.Width,
+                        of.Height,
+                        of.Format.0,
+                        row.Footprint.RowPitch,
+                        row.Footprint.Format.0
+                    )
+                });
+            }
+            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row, colour), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
     }
@@ -5083,6 +5245,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                prelude_aliases: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -7536,11 +7699,7 @@ impl Host {
                     if let Some(indirects) = indirects {
                         text.push_str(&indirects_around(history, done as usize, &indirects));
                     }
-                    // (Without markers a list that stopped midway says what
-                    // it may have been at only by what it binds.)
-                    if (done == 0 || markers.is_empty())
-                        && let Some(bound) = bound
-                    {
+                    if let Some(bound) = bound {
                         let pipelines = bound.lock().unwrap_or_else(|e| e.into_inner());
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
@@ -7906,6 +8065,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.prelude_aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8006,6 +8166,27 @@ impl HostList {
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
             || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether this list has already recorded a state for `copy`.
+    pub(crate) fn has_state(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+    }
+
+    /// Defers a pre-list alias copy (`from` -> `through` -> `to`) to run in
+    /// `prelude` ahead of any 3D / `DispatchMesh` commands in this list.
+    pub(crate) fn defer_prelude_alias(
+        &self,
+        from: std::sync::Arc<crate::resource::HostTexture>,
+        to: std::sync::Arc<crate::resource::HostTexture>,
+        through: std::sync::Arc<crate::texture::Through>,
+    ) {
+        self.prelude_aliases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((from, to, through));
+        self.changed_something();
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -8142,12 +8323,27 @@ impl HostList {
         // still recording the title's commands cannot take. This use sees
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
+        // On Intel Arc (`intel_depth_twin_pass`), single-plane depth twins
+        // (`twin.through.is_none()`) are also deferred to `twins_to_depth`
+        // so `CopyResource` never runs mid-list after `DispatchMesh`.
+        let defer_intel = copy && !colour && twin.through.is_none() && intel_depth_twin_pass();
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+        } else if defer_intel {
+            // Only defer `twin -> depth` to list close when the list is reading
+            // depth. If this use writes/clears `depth`, `depth` is now newer
+            // than the twin (`u.behind[1] = Some(true)`), so overwriting it
+            // with the stale twin at list close would clobber rendered shadows.
+            if !write {
+                u.late = true;
+            }
+        } else if write && !colour && twin.through.is_none() && intel_depth_twin_pass() {
+            // A subsequent depth write/clear supersedes any deferred twin draw.
+            u.late = false;
         }
         drop(twins);
-        if copy {
+        if copy && !defer_intel {
             self.twin_copy(&depth, &twin, colour);
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
@@ -8179,6 +8375,24 @@ impl HostList {
         self.settle(plane, UNORDERED_ACCESS);
     }
 
+    /// Draws a single-plane colour twin (`R16_TYPELESS` / `R32_TYPELESS`) into
+    /// its depth texture via [`record_plane_pass`] instead of `CopyResource`
+    /// (`intel_depth_twin_pass`). Only for list close (`twins_to_depth`).
+    fn pass_colour_to_depth(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &crate::resource::Twin,
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        crate::resource::TWINS[2].fetch_add(1, Ordering::Relaxed);
+        self.settle(depth, DEPTH_WRITE);
+        self.settle(&twin.colour, PIXEL_SHADER_RESOURCE);
+        record_plane_pass(&self.list, &depth.texture, &twin.colour.texture);
+        self.settle(&twin.colour, UNORDERED_ACCESS);
+    }
+
     /// Records the copy of a depth texture into its colour twin (`colour`)
     /// or of the twin into the depth texture, with the moves to the copy
     /// states. The twin is left in the unordered access state.
@@ -8198,7 +8412,7 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
-        record_twin_copy(&self.list, &depth.texture, twin, colour);
+        record_twin_copy(&self.list, Some(self), &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
@@ -8210,6 +8424,7 @@ impl HostList {
     /// map for reading but the pass that fills the next one).
     fn twins_to_depth(&self) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        let use_pass = intel_depth_twin_pass();
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
             .values_mut()
@@ -8218,15 +8433,20 @@ impl HostList {
                 // Not copied again if the list copied since the last write
                 // and only the depth plane's pass is left.
                 let copy = u.behind[0] == Some(true);
+                let late = u.late;
                 u.behind[0] = Some(false);
                 u.late = false;
-                (u.depth.clone(), u.twin.clone(), copy)
+                let plane_draw = use_pass && u.twin.through.is_none() && (copy || late);
+                (u.depth.clone(), u.twin.clone(), copy && !plane_draw, plane_draw)
             })
             .collect();
         drop(twins);
-        for (depth, twin, copy) in &written {
+        for (depth, twin, copy, plane_draw) in &written {
             if *copy {
                 self.twin_copy(depth, twin, false);
+            }
+            if *plane_draw {
+                self.pass_colour_to_depth(depth, twin);
             }
             // Nothing of the title's is recorded after this: the pass may
             // leave its own pipeline and target set.
@@ -8257,7 +8477,7 @@ impl HostList {
         let wanted = std::mem::take(&mut self.deferred().back_wanted);
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
-            if let Some(back) = crate::texback::record(&self.list, target) {
+            if let Some(back) = crate::texback::record(self, target) {
                 self.deferred().texture_backs.push(back);
             }
         }
@@ -8289,7 +8509,8 @@ impl HostList {
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() {
+        let aliases = self.prelude_aliases.lock().unwrap_or_else(|e| e.into_inner());
+        if twins.is_empty() && uploads.is_empty() && states.is_empty() && aliases.is_empty() {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -8315,30 +8536,35 @@ impl HostList {
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut copying = std::collections::HashMap::new();
+        let mut restore: std::collections::HashMap<usize, (u32, std::sync::Arc<crate::resource::HostTexture>)> =
+            std::collections::HashMap::new();
+        let use_pass = intel_depth_twin_pass();
+        const DEPTH_WRITE: u32 = 0x10;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
+            let plane_draw = use_pass && !*colour && twin.through.is_none();
+            let pairs = if plane_draw {
+                [(&twin.colour, PIXEL_SHADER_RESOURCE), (depth, DEPTH_WRITE)]
+            } else if *colour {
+                [(depth, COPY_SOURCE), (&twin.colour, COPY_DEST)]
             } else {
-                (&twin.colour, depth)
+                [(&twin.colour, COPY_SOURCE), (depth, COPY_DEST)]
             };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+            for (texture, state) in pairs {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
+                let orig = texture.state.load(Ordering::Relaxed);
+                let real = copying.get(&key).copied().unwrap_or(orig);
                 if real != state {
                     to_copy.push(transition(
                         &texture.texture,
                         host_state(real),
                         host_state(state),
                     ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
                 }
+                if !states.contains_key(&key) {
+                    restore.entry(key).or_insert_with(|| (orig, texture.clone()));
+                }
+                copying.insert(key, state);
             }
         }
         // The uploads decided at submission: each host copy to the copy
@@ -8367,14 +8593,55 @@ impl HostList {
                     },
                 });
             }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            let orig = copy.state.load(Ordering::Relaxed);
+            let real = copying.get(&key).copied().unwrap_or(orig);
             if real != COPY_DEST {
                 to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
-                if !states.contains_key(&key) {
-                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
-                }
+            }
+            if !states.contains_key(&key) {
+                restore.entry(key).or_insert_with(|| (orig, copy.clone()));
             }
             copying.insert(key, COPY_DEST);
+        }
+        // Pre-list alias copies (`from` -> `through` -> `to`) run after any
+        // twin syncs and uploads, each with its own transition barriers so
+        // overlapping textures never conflict.
+        let mut alias_steps = Vec::with_capacity(aliases.len());
+        for (from_copy, to_copy, through) in aliases.iter() {
+            let mut pre = Vec::new();
+            if crate::pool::on() && in_card_heap(&to_copy.texture) {
+                pre.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&to_copy.texture) },
+                        }),
+                    },
+                });
+            }
+            for (tex, want) in [(from_copy, COPY_SOURCE), (to_copy, COPY_DEST)] {
+                let key = std::sync::Arc::as_ptr(tex) as usize;
+                let orig = tex.state.load(Ordering::Relaxed);
+                let real = copying.get(&key).copied().unwrap_or(orig);
+                if real != want {
+                    pre.push(transition(&tex.texture, host_state(real), host_state(want)));
+                }
+                if !states.contains_key(&key) {
+                    restore.entry(key).or_insert_with(|| (orig, tex.clone()));
+                }
+                copying.insert(key, want);
+            }
+            alias_steps.push((pre, from_copy, to_copy, through));
+        }
+        for (key, (orig, tex)) in restore {
+            if let Some(&cur) = copying.get(&key)
+                && cur != orig
+            {
+                barriers.push(transition(&tex.texture, host_state(cur), host_state(orig)));
+            }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
@@ -8382,7 +8649,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && alias_steps.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -8398,17 +8665,34 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
+                // Batch aliasing and pre-copy transitions into a single
+                // ResourceBarrier call to cut Intel Arc D3D12 driver overhead.
+                if !aliasing.is_empty() && !to_copy.is_empty() {
+                    let mut initial = Vec::with_capacity(aliasing.len() + to_copy.len());
+                    initial.extend_from_slice(&aliasing);
+                    initial.extend_from_slice(&to_copy);
+                    list.ResourceBarrier(&initial);
+                } else if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
+                } else if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                    if use_pass && !*colour && twin.through.is_none() {
+                        crate::resource::TWINS[2].fetch_add(1, Ordering::Relaxed);
+                        record_plane_pass(list, &depth.texture, &twin.colour.texture);
+                    } else {
+                        record_twin_copy(list, None, &depth.texture, twin, *colour);
+                    }
                 }
                 for (upload, _) in uploads {
                     upload.record(list);
+                }
+                for (pre, from_copy, to_copy, through) in &alias_steps {
+                    if !pre.is_empty() {
+                        list.ResourceBarrier(pre);
+                    }
+                    through.record(list, &from_copy.texture, &to_copy.texture);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -8787,13 +9071,9 @@ impl HostList {
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // common state at the start of every recording (buffers implicitly
+        // promote from COMMON to COPY_DEST per D3D12 spec, saving a barrier).
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
@@ -10825,8 +11105,40 @@ struct Presenter {
     /// resizes; and whether presents still ask for it (a refused one turns it off).
     tearing: bool,
     presents_tearing: bool,
+    /// Optional DXGI waitable frame-latency object (`GetFrameLatencyWaitableObject`)
+    /// for standard (non-FG) swap chains, capping queued CPU frames cleanly.
+    waitable: Option<HANDLE>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some(h) = self.waitable.take() {
+            // SAFETY: handle returned by `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
+    }
+}
+
+/// Whether standard (non-frame-gen) swap chains use
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (default on;
+/// `VICTORY_WAITABLE_SWAPCHAIN=0` turns it off).
+fn waitable_swapchain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAITABLE_SWAPCHAIN").is_none_or(|v| v != "0"))
+}
+
+/// Maximum frame latency for waitable swap chains (`VICTORY_MAX_FRAME_LATENCY`,
+/// 1..=3, default 2).
+fn max_frame_latency() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_MAX_FRAME_LATENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(2, |n| n.clamp(1, 3))
+    })
 }
 
 /// Whether the swap chain may show a frame at once rather than at the next
@@ -10848,9 +11160,16 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
     asked.is_ok() && allowed.as_bool()
 }
 
-/// The swap chain's flags for [`tearing`].
-fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
-    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+/// The swap chain's flags for [`tearing`] and optional waitable frame latency.
+fn chain_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = 0i32;
+    if tearing {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11451,8 +11770,13 @@ impl Host {
             crate::streamline::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                p.swap_chain.ResizeBuffers(
+                    BUFFERS,
+                    width,
+                    height,
+                    format,
+                    chain_flags(p.tearing, p.waitable.is_some()),
+                )
             };
             match resized {
                 Ok(()) => {
@@ -11492,6 +11816,10 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
+            if let Some(waitable) = p.waitable {
+                // Cap queued frames ahead of DWM/scanout without ever hanging.
+                let _ = windows::Win32::System::Threading::WaitForSingleObjectEx(waitable, 1000, false);
+            }
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -11647,6 +11975,19 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // Intel XeSS-FG: snapshot depth/motion/hudless in-order on the open
+            // copy command list (`FG_RV_ONLY_NOW`) right before Present.
+            if !crate::pipeline::hold_present() {
+                crate::streamline::xess::before_present(
+                    list,
+                    frame,
+                    &crate::streamline::Planes {
+                        base: (texture, state_u32),
+                        overlay: overlay.filter(|_| composed),
+                        size: [width, height],
+                    },
+                );
+            }
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps).
             crate::streamline::fsr::before_present(
@@ -11741,8 +12082,10 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // (Not with FSR 3 frame generation: its frame interpolation swap chain paces the presents.)
-            let tearing = tearing(&factory) && !crate::streamline::fsr::asked_from_env();
+            // (Not with FSR 3 or Intel XeSS-FG frame generation: their frame interpolation swap chains pace the presents.)
+            let tearing = tearing(&factory)
+                && !crate::streamline::fsr::asked_from_env()
+                && !crate::streamline::xess::fg_asked_from_env();
             tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -11755,24 +12098,39 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: chain_flags(tearing).0 as u32,
+                Flags: chain_flags(tearing, false).0 as u32,
                 ..Default::default()
             };
-            // FSR 3 frame generation (where DLSS Frame Generation does not
-            // run, or in its place): FidelityFX's frame interpolation swap chain.
-            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc);
+            // Intel XeSS-FG swap chain (`VICTORY_XESS_FRAMEGEN=1`, paired with XeLL).
+            let xess_fg = crate::streamline::xess::fg_swap_chain(&factory, &self.queue, hwnd, &desc);
+            if xess_fg.is_some() {
+                let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
+            // FSR 3 frame generation (where Intel XeSS-FG and DLSS Frame Generation do not
+            // run, or in their place): FidelityFX's frame interpolation swap chain.
+            let fsr = if xess_fg.is_some() {
+                None
+            } else {
+                crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc)
+            };
             if fsr.is_some() {
                 // Alt+Enter would take FidelityFX's swap chain to exclusive full screen (VIctory-NVIDIA a30a8eca).
                 let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             }
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
-            let proxied = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
+            let proxied = if xess_fg.is_some() || fsr.is_some() {
+                None
+            } else {
+                crate::streamline::swap_chain_factory(&factory)
+            }
+            .map(|(proxy, queue)| {
                 proxy
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = if let Some(swap_chain) = fsr { swap_chain } else { match proxied {
+            let mut want_waitable = false;
+            let swap_chain = if let Some(swap_chain) = xess_fg.or(fsr) { swap_chain } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::streamline::swap_chain_made(true, None);
                     // Frame generation must be off across a change between
@@ -11785,14 +12143,38 @@ impl Host {
                 }
                 Some(Err(e)) => {
                     crate::streamline::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                    want_waitable = waitable_swapchain();
+                    let mut std_desc = desc;
+                    std_desc.Flags = chain_flags(tearing, want_waitable).0 as u32;
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &std_desc, None, None)?.cast::<IDXGISwapChain3>()?
                 }
                 // (`VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame
                 // generation: Streamline's proxy of it, for its present hook.)
-                None => crate::streamline::present_hooked(
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
-                ),
+                None => {
+                    want_waitable = waitable_swapchain();
+                    let mut std_desc = desc;
+                    std_desc.Flags = chain_flags(tearing, want_waitable).0 as u32;
+                    crate::streamline::present_hooked(
+                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &std_desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    )
+                }
             } };
+            let waitable = if want_waitable {
+                let max_lat = max_frame_latency();
+                let _ = swap_chain.SetMaximumFrameLatency(max_lat);
+                let h = swap_chain.GetFrameLatencyWaitableObject();
+                if !h.is_invalid() {
+                    tracing::info!(
+                        max_frame_latency = max_lat,
+                        "swap chain: waitable frame latency object active (VICTORY_WAITABLE_SWAPCHAIN=0 turns off)"
+                    );
+                    Some(h)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -11809,6 +12191,7 @@ impl Host {
                 composer: None,
                 tearing,
                 presents_tearing: tearing,
+                waitable,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
@@ -12263,6 +12646,17 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
             .map_or("no marker", |(_, s)| s.as_str());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+    }
+    // Also show the last 6 markers before the barrier so a shader that hung
+    // before a ResourceBarrier + CopyTextureRegion is visible.
+    let prior: Vec<_> = markers
+        .iter()
+        .filter(|(at, _)| (*at as usize) < from)
+        .rev()
+        .take(6)
+        .collect();
+    for (at, s) in prior.into_iter().rev() {
+        text.push_str(&format!("; prior marker @{at}: {s}"));
     }
     text
 }

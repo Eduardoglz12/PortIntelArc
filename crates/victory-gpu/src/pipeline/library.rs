@@ -803,6 +803,11 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
+    // Si esta ejecución tiene host-pipelines.bin mapeado, dejar la versión nueva
+    // como host-pipelines.next para que el próximo arranque haga el rename limpio.
+    if VIEW[0].load(Ordering::Relaxed) != 0 {
+        return std::fs::rename(tmp, dir.join(NEXT_FILE));
+    }
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
 }
 

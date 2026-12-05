@@ -59,6 +59,8 @@ enum Mode {
     On,
     /// On and off by turns, to compare the two in one run (the log says when).
     ByTurns,
+    /// Explicitly forced even on Intel Arc GPUs.
+    Force,
 }
 
 fn mode() -> Mode {
@@ -66,13 +68,24 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
         Ok("turns") => Mode::ByTurns,
+        Ok("force") => Mode::Force,
         _ => Mode::Off,
     })
 }
 
 /// A submission of the title's goes to `device`'s drawing queue.
 pub(super) fn sent(device: &ID3D12Device) {
-    if mode() == Mode::Off {
+    let m = mode();
+    if m == Mode::Off {
+        return;
+    }
+    if m != Mode::Force && crate::indirect::intel(device) {
+        static SKIPPED: std::sync::Once = std::sync::Once::new();
+        SKIPPED.call_once(|| {
+            tracing::info!(
+                "Intel Arc GPU: VICTORY_CARD_AWAKE disabled (async compute keep-alive crashes igd12um64xe2.dll; set VICTORY_CARD_AWAKE=force to override)"
+            );
+        });
         return;
     }
     let now = now_ms();

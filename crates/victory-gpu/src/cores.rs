@@ -38,6 +38,53 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets of slower (efficiency) classes, if the processor has hybrid cores.
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect()
+}
+
+/// Applies Windows 11 EcoQoS (`ThreadPowerThrottling`) and prefers efficiency
+/// cores (where available on hybrid CPUs) for low-priority background threads
+/// (PSO compilation, memory pre-allocation, shader scanning) so P-cores stay
+/// free for the Intel Arc D3D12 driver and frame submission path.
+/// Opt-out: `VICTORY_ECO_QOS=0`.
+pub(crate) fn run_in_background(what: &str) {
+    static ECO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ECO.get_or_init(|| std::env::var_os("VICTORY_ECO_QOS").is_none_or(|v| v != "0")) {
+        return;
+    }
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: plain thread-power-throttling hint for the current thread.
+    let eco_ok = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    }
+    .is_ok();
+    static SLOW: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let slow = SLOW.get_or_init(|| slow_of(&cpu_sets()));
+    let pinned_slow = if !slow.is_empty() && stage() > 0 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread as RawThread, SetThreadSelectedCpuSets};
+        // SAFETY: our own thread and a list of system CPU set ids.
+        unsafe { SetThreadSelectedCpuSets(RawThread(), slow.as_ptr(), slow.len() as u32) != 0 }
+    } else {
+        false
+    };
+    tracing::debug!(what, eco_ok, pinned_slow, slow_cores = slow.len(), "background worker configured with EcoQoS (VICTORY_ECO_QOS=0 turns off)");
+}
+
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
 /// one by one; 2 (the default): the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
@@ -118,9 +165,12 @@ mod tests {
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
         assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
+        assert_eq!(slow_of(&[(256, 1), (257, 1), (258, 0)]), [258]);
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
+        assert!(slow_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        std::thread::spawn(|| run_in_background("test")).join().unwrap();
     }
 }

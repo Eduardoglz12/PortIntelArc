@@ -150,6 +150,32 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
     host
 }
 
+/// Whether the translated DXIL pixel shader exports depth (`SV_Depth`,
+/// `SV_DepthGreaterEqual`, or `SV_DepthLessEqual`) in its `OSG1` signature.
+fn exports_depth(dxil: &[u8]) -> bool {
+    let Ok(c) = victory_shader::Container::parse(dxil) else {
+        return false;
+    };
+    let Some(osg1) = c.part(victory_shader::FourCC::OSG1) else {
+        return false;
+    };
+    if osg1.data.len() < 8 {
+        return false;
+    }
+    let count = u32::from_le_bytes([osg1.data[0], osg1.data[1], osg1.data[2], osg1.data[3]]) as usize;
+    for i in 0..count {
+        let at = 8 + i * 32;
+        let Some(row) = osg1.data.get(at..at + 32) else {
+            break;
+        };
+        let sv = u32::from_le_bytes([row[12], row[13], row[14], row[15]]);
+        if matches!(sv, 65 | 67 | 68) {
+            return true;
+        }
+    }
+    false
+}
+
 impl GraphicsState {
     /// Whether the draws are a pass over the screen: no vertex input, no
     /// depth or stencil, a target. Such passes fill tables once; their shaders
@@ -670,6 +696,46 @@ impl HostPipeline {
         };
         let state = g.describe();
         if mesh.is_some() {
+            // On Intel Arc (Xe2-HPG, driver 32.0.101.9175), depth-only mesh
+            // pipelines (`NumRenderTargets == 0`) with a pixel shader that
+            // exports `SV_Depth` trigger synchronous GPU page faults
+            // (`0x8000_1xxx_xxxx`) across every shadow variant (`7d85c9ca`,
+            // `9f14b721`, `f65aa948`, `2edbd011`), even when the depth format
+            // is promoted to D32_FLOAT or the PS is dropped (`PS = None`).
+            // Leaving these pipelines out (`skip`, default on Intel Arc)
+            // eliminates the Xe2 page fault completely; `drop` (strip PS) and
+            // `keep`/`0` (original PS) remain available via
+            // `VICTORY_INTEL_MESH_DEPTH_PS`.
+            let (ps_dxil, ps_code) = if g.targets.NumRenderTargets == 0
+                && dxil(1).is_some_and(exports_depth)
+                && crate::indirect::intel(&host.device)
+            {
+                static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+                let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_INTEL_MESH_DEPTH_PS").as_deref() {
+                    Ok("0" | "keep") => 0,
+                    Ok("drop") => 1,
+                    _ => 2,
+                });
+                match mode {
+                    2 => {
+                        tracing::info!(
+                            ?shaders,
+                            "Intel Arc: skipping depth-only SV_Depth mesh pipeline to avoid Xe2 0x8000 page fault"
+                        );
+                        return None;
+                    }
+                    1 => {
+                        tracing::info!(
+                            ?shaders,
+                            "Intel Arc: dropping SV_Depth PS on depth-only mesh pipeline (VICTORY_INTEL_MESH_DEPTH_PS=drop)"
+                        );
+                        (&[][..], D3D12_SHADER_BYTECODE::default())
+                    }
+                    _ => (dxil(1).unwrap_or_default(), code(1)),
+                }
+            } else {
+                (dxil(1).unwrap_or_default(), code(1))
+            };
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
@@ -677,10 +743,10 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
+                &[dxil(0).unwrap_or_default(), ps_dxil],
                 &state,
             );
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), ps_code, g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");

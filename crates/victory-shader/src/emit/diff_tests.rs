@@ -1235,10 +1235,10 @@ fn translated_compute_matches_pc() {
                 View::HalfUav(_) => 8,
                 View::Buffer { stride, .. } => match stride {
                     Stride::Raw => 1,
-                    Stride::Typed => 16,
+                    Stride::Typed => 16 | super::VIEW_TYPED_32,
                     Stride::Structured(s) => s,
                     Stride::Format(f, bytes) => {
-                        let kind = match f.0 as u32 {
+                        let int = match f.0 as u32 {
                             3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => {
                                 super::VIEW_INTEGER
                             }
@@ -1247,7 +1247,13 @@ fn translated_compute_matches_pc() {
                             }
                             _ => 0,
                         };
-                        bytes | kind
+                        let typed_32 = match f.0 as u32 {
+                            2 | 3 | 4 | 6 | 7 | 8 | 16 | 17 | 18 | 41 | 42 | 43 => {
+                                super::VIEW_TYPED_32
+                            }
+                            _ => 0,
+                        };
+                        bytes | int | typed_32
                     }
                 },
                 _ => 0,

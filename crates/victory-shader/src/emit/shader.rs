@@ -30,13 +30,21 @@ pub const SLOT_STRIDES: u8 = 255;
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: a typed buffer view whose channels are 32-bit
+/// (`R32_*`, `R32G32_*`, `R32G32B32_*`, `R32G32B32A32_*`). On Intel Arc
+/// without raw twins, untyped raw/structured LSC ops compare byte offsets
+/// against the typed descriptor's `NumElements`, truncating accesses past
+/// `1/4` (or `1/8`, `1/16`) of the buffer; shaders branch to typed buffer ops
+/// (`TypedBuffer`, `kind = 10`) when this bit and matching element stride are
+/// set.
+pub const VIEW_TYPED_32: u32 = 1 << 29;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 

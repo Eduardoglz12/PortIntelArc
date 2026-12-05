@@ -465,13 +465,18 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_RDNA=0`: not AMD's,
-    // then NVIDIA's unless `VICTORY_HOST_NVIDIA=0`.)
+    // (`VICTORY_HOST_WAVE=32`: as for a host of 32-lane waves; `VICTORY_HOST_MIN_WAVE=16`: Intel Arc Xe2;
+    // `VICTORY_HOST_RDNA=0`: not AMD's, then Intel if `VICTORY_HOST_INTEL=1`, else NVIDIA unless `VICTORY_HOST_NVIDIA=0`.)
     let wave = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64);
     victory_shader::emit::set_host_max_wave(wave);
+    if let Some(min_w) = std::env::var("VICTORY_HOST_MIN_WAVE").ok().and_then(|v| v.trim().parse().ok()) {
+        victory_shader::emit::set_host_min_wave(min_w);
+    }
     let rdna = std::env::var_os("VICTORY_HOST_RDNA").is_none_or(|v| v != "0");
+    let intel = !rdna && std::env::var_os("VICTORY_HOST_INTEL").is_some_and(|v| v == "1");
     victory_shader::emit::set_host_rdna(rdna);
-    victory_shader::emit::set_host_nvidia(!rdna && std::env::var_os("VICTORY_HOST_NVIDIA").is_none_or(|v| v != "0"));
+    victory_shader::emit::set_host_intel(intel);
+    victory_shader::emit::set_host_nvidia(!rdna && !intel && std::env::var_os("VICTORY_HOST_NVIDIA").is_none_or(|v| v != "0"));
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();

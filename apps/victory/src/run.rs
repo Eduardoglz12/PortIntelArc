@@ -130,9 +130,18 @@ pub fn run(
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
-    if fsr_path && !asked.any() {
+    let upscaler = (available.xess.sr || available.xess.fg || available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    if fsr_path && !asked.any() && !asked.xess.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
+    }
+    if asked.xess.any() {
+        println!(
+            "upscaling      Intel XeSS-SR {}, XeSS-FG {}, XeLL {}{}",
+            if available.xess.sr { "on (XMX)" } else if asked.xess.sr { "asked, not available" } else { "off" },
+            if available.xess.fg { "on" } else if asked.xess.fg { "asked, not available" } else { "off" },
+            if available.xess.xell { "on" } else if asked.xess.xell { "asked, not available" } else { "off" },
+            upscaler.map(|m| format!(", scene at the {} scale ({:.3})", m.name(), m.scale())).unwrap_or_default()
+        );
     }
     if asked.any() {
         println!(

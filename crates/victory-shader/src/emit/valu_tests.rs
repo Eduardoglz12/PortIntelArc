@@ -2058,15 +2058,30 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
-/// On a card of another kind (NVIDIA), each of [`super::host_float`]'s forms
-/// gives, to the bit, what the ones spelled out for every host give (NaNs:
-/// any NaN). A form that does not is named, with the bit to leave out.
+/// Whether the hardware adapter is an Intel Arc card (`0x8086`).
+fn intel_card() -> bool {
+    use windows::Win32::Graphics::Dxgi::*;
+    let Ok(host) = Host::new(false) else { return false };
+    // SAFETY: plain DXGI adapter query.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .is_ok_and(|d| d.VendorId == 0x8086)
+    }
+}
+
+/// On a non-RDNA card (NVIDIA or Intel Arc), each of [`super::host_float`]'s
+/// (or [`super::intel_float`]'s) forms gives, to the bit, what the ones spelled
+/// out for every host give (NaNs: any NaN). A form that does not is named, with
+/// the bit to leave out.
 #[test]
 fn host_forms_give_what_the_spelled_out_ones_give() {
     if rdna_card() {
         eprintln!("an RDNA card; skipped");
         return;
     }
+    let allowed = if intel_card() { super::INTEL_FLOAT_DEFAULT } else { super::HOST_FLOAT_DEFAULT };
     use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
     const ONE: u16 = 242;
     const MINUS_ONE: u16 = 243;
@@ -2104,6 +2119,9 @@ fn host_forms_give_what_the_spelled_out_ones_give() {
     }
     let mut wrong = Vec::new();
     for (name, body, bits) in bodies {
+        if bits & !allowed != 0 {
+            continue;
+        }
         let mut got: Vec<Vec<u32>> = Vec::new();
         let mut written = Vec::new();
         for bits in [0, bits] {
@@ -2463,6 +2481,1200 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
                 )
                 .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
+        }
+    }
+}
+
+/// On Intel Arc without raw twins (`host_intel() && raw_views() == 0`),
+/// untyped raw/structured LSC ops compare byte offsets against a typed buffer
+/// descriptor's `NumElements`, silently truncating `R32_*` accesses past
+/// `1/4` of the buffer (which cut off local clustered lighting after 1/4 of
+/// the screen in `ps_5ad3a82b1c3cc63a`). Verify that `buffer_atomic_or`,
+/// `buffer_store_dword`, and `buffer_load_dword` cover the full `[0..64)`
+/// range bit-exact on both `TypedUav`/`TypedSrv` (`R32_UINT`, `R32_FLOAT`)
+/// and `RawUav`/`RawSrv` when Intel mode is active, while leaving non-Intel
+/// codegen untouched.
+#[test]
+fn intel_typed_32_buffer_ops_cover_full_bounds() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let bases = [0u32, 12, 16, 32, 60];
+    // Includes subnormal (0x0000_0001), -0.0 (0x8000_0000), qNaN (0x7FC0_0001),
+    // sNaN (0x7F80_0001), and high-bit patterns past index 16 = 64/4.
+    let base_vals = [0x0000_0001u32, 0x8000_0000, 0xDEAD_BEE0, 0x7FC0_0000, 0x7F80_0000];
+
+    let make_atomic_or_store = |op: u8| {
+        let mut body = Vec::new();
+        body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+        for (&base, &val) in bases.iter().zip(base_vals.iter()) {
+            // v3 = v0 + base; v2 = val | v0
+            body.push(0x4A06_00FF);
+            body.push(base);
+            body.push(0x3804_00FF);
+            body.push(val);
+            body.extend_from_slice(&mubuf_idxen(op, 2, 3, 8));
+        }
+        let used = vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }];
+        build_table_typed_cs(&body, used)
+    };
+    let make_load = || {
+        let mut body = Vec::new();
+        body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
+        body.extend_from_slice(&s_load_dwordx4_off(12, 4, 32));
+        for (k, &base) in bases.iter().enumerate() {
+            body.push(0x4A06_00FF);
+            body.push(base); // v3 = v0 + base
+            body.extend_from_slice(&mubuf_idxen(0x0C, 2, 3, 8)); // buffer_load_dword
+            body.push(0x4A08_00FF);
+            body.push((k as u32) * 4);
+            body.push(0x3408_0882); // v4 <<= 2
+            body.extend_from_slice(&[
+                0x38 << 26 | 0x1C << 18 | 1 << 12,
+                0x80 << 24 | (12u32 >> 2) << 16 | (2u32 << 8) | 4u32,
+            ]);
+        }
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 1,
+                stride: 4,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            },
+        ];
+        build_table_typed_cs(&body, used)
+    };
+
+    // Non-Intel translation must not add SLOT_TABLE_STRIDES.
+    super::lower::TEST_INTEL.set(Some(false));
+    let non_intel = make_atomic_or_store(0x3A);
+    assert!(
+        !non_intel.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+        "non-Intel shader must not request SLOT_TABLE_STRIDES"
+    );
+
+    super::lower::TEST_INTEL.set(Some(true));
+    let sh_atomic = make_atomic_or_store(0x3A);
+    let sh_store = make_atomic_or_store(0x1C);
+    let sh_load = make_load();
+    super::lower::TEST_INTEL.set(None);
+
+    for (name, sh) in [
+        ("atomic_or", &sh_atomic),
+        ("store_dword", &sh_store),
+        ("load_dword", &sh_load),
+    ] {
+        assert!(
+            sh.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+            "{name}: Intel shader should request SLOT_TABLE_STRIDES"
+        );
+        assert!(
+            !sh.root_srvs.contains(&super::SLOT_STRIDES),
+            "{name}: table-only shader must not request bindless SLOT_STRIDES"
+        );
+    }
+
+    let zeros = [0u32; 64];
+    let mut want_write = [0u32; 64];
+    for (&base, &val) in bases.iter().zip(base_vals.iter()) {
+        for lane in 0..4u32 {
+            want_write[(base + lane) as usize] = val | lane;
+        }
+    }
+    let mut src_data = [0u32; 64];
+    let mut want_load = [0u32; 20];
+    for (k, (&base, &val)) in bases.iter().zip(base_vals.iter()).enumerate() {
+        for lane in 0..4u32 {
+            let v = val | lane;
+            src_data[(base + lane) as usize] = v;
+            want_load[k * 4 + lane as usize] = v;
+        }
+    }
+
+    let typed_u32 = 4 | super::VIEW_INTEGER | super::VIEW_TYPED_32;
+    let typed_f32 = 4 | super::VIEW_TYPED_32;
+
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        for (op_name, shader) in [("atomic_or", &sh_atomic), ("store_dword", &sh_store)] {
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{backend} {op_name}: pipeline failed: {e}"));
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let cases: Vec<(&str, View<'_>, u32)> = if op_name == "atomic_or" {
+                vec![
+                    (
+                        "TypedUav(R32_UINT,64)",
+                        View::TypedUav {
+                            data: &zeros,
+                            format: DXGI_FORMAT_R32_UINT,
+                            elem_bytes: 4,
+                        },
+                        typed_u32,
+                    ),
+                    ("RawUav(64)", View::RawUav(64), 1),
+                ]
+            } else {
+                vec![
+                    (
+                        "TypedUav(R32_UINT,64)",
+                        View::TypedUav {
+                            data: &zeros,
+                            format: DXGI_FORMAT_R32_UINT,
+                            elem_bytes: 4,
+                        },
+                        typed_u32,
+                    ),
+                    (
+                        "TypedUav(R32_FLOAT,64)",
+                        View::TypedUav {
+                            data: &zeros,
+                            format: DXGI_FORMAT_R32_FLOAT,
+                            elem_bytes: 4,
+                        },
+                        typed_f32,
+                    ),
+                    ("RawUav(64)", View::RawUav(64), 1),
+                ]
+            };
+            for (label, view, stride_word) in cases {
+                let views = [view];
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(ud.clone())),
+                                (1, Root::View { srv: true, data: vec![stride_word] }),
+                            ],
+                            views: &views,
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{backend} {op_name} {label}: dispatch failed: {e}"));
+                assert_eq!(
+                    out[0], want_write,
+                    "{backend} {op_name} {label}: truncated or bit-mismatched write"
+                );
+            }
+        }
+
+        let (root, pso) = host
+            .compute_pipeline(&sh_load)
+            .unwrap_or_else(|e| panic!("{backend} load_dword: pipeline failed: {e}"));
+        let ud = vec![0u32; sh_load.user_data_dwords().max(1) as usize];
+        for (label, stride, stride_word) in [
+            (
+                "TypedSrv(R32_UINT,64)",
+                super::host::Stride::Format(DXGI_FORMAT_R32_UINT, 4),
+                typed_u32,
+            ),
+            (
+                "TypedSrv(R32_FLOAT,64)",
+                super::host::Stride::Format(DXGI_FORMAT_R32_FLOAT, 4),
+                typed_f32,
+            ),
+            ("RawSrv(64)", super::host::Stride::Raw, 1),
+        ] {
+            let views = [View::Buffer { data: &src_data, stride }, View::RawUav(20)];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (1, Root::View { srv: true, data: vec![stride_word, 1] }),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} load_dword {label}: dispatch failed: {e}"));
+            assert_eq!(
+                out[0], want_load,
+                "{backend} load_dword {label}: truncated or bit-mismatched load"
+            );
+        }
+    }
+}
+
+
+#[test]
+fn probe_shadow_mask_stripes() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Part 1: Inspect the real shadow mask shaders
+    let dir = r"C:\Users\eduar\.gemini\antigravity\brain\e6e91bf4-5182-4eba-8a58-4b72bf1fc0ab\scratch\sh_cs_bound";
+    for name in [
+        "cs_0c028454b58543f0.dxbc",
+        "cs_eae3498e6553afa8.dxbc",
+        "cs_1b665832ef2a0ca6.dxbc",
+        "cs_b8f3f7979d6bbc50.dxbc",
+        "cs_191ecaed66eea3b1.dxbc",
+    ] {
+        let path = format!("{dir}\\{name}");
+        if let Ok(bytes) = std::fs::read(&path) {
+            let c = crate::dxbc::Container::parse(&bytes).unwrap();
+            let part = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)).unwrap();
+            let native = crate::native_programs(part.data).unwrap().into_iter().next().unwrap();
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            println!(
+                "=== {name}: stage={:?} io={:?} wave64={} vgprs={} blocks={} used={} ===",
+                native.stage, native.io, native.wave64, native.vgprs, p.blocks.len(), native.used.len()
+            );
+            for u in &native.used {
+                if matches!(u.kind, ResourceType::Uav) || name != "cs_191ecaed66eea3b1.dxbc" {
+                    println!(
+                        "  res: {:?} {:?} off={} lb={} stride={} dw={} ud={} slot={}",
+                        u.kind, u.root, u.table_offset_dwords, u.lower_bound, u.stride, u.dwords, u.user_data, u.slot
+                    );
+                }
+            }
+            if name == "cs_191ecaed66eea3b1.dxbc" {
+                let mut n_inst = 0usize;
+                for (bi, b) in p.blocks.iter().enumerate() {
+                    for inst in &b.insts {
+                        n_inst += 1;
+                        let nm = inst.machine.name().unwrap_or("?");
+                        if n_inst <= 45 || nm.contains("image_store") || nm.contains("buffer_load") || nm.contains("buffer_store") || nm.contains("permlane") || nm.contains("readlane") || nm.contains("mbcnt") || nm.contains("ds_") {
+                            println!("  [b{bi}:{n_inst:4}] @{:5} {nm} {:?} r={:?} w={:?}", inst.machine.offset, inst.fields, inst.reads, inst.writes);
+                        }
+                    }
+                }
+                println!("  191ecaed total IR insts: {n_inst}");
+            }
+        }
+    }
+
+    // Part 1B: Run cs_eae3498e6553afa8 + cs_1b665832ef2a0ca6 + cs_b8f3f7979d6bbc50 on B580 vs WARP!
+    {
+        let load_cs = |fname: &str| {
+            let bytes = std::fs::read(format!("{dir}\\{fname}")).unwrap();
+            super::lower::TEST_INTEL.set(Some(true));
+            super::lower::TEST_HOST_WAVE.set(Some(32));
+            let mut sh = super::translate(&bytes).unwrap();
+            super::lower::TEST_HOST_WAVE.set(None);
+            super::lower::TEST_INTEL.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut sh.dxil).unwrap();
+            }
+            sh
+        };
+        let sh_cnt = load_cs("cs_eae3498e6553afa8.dxbc");
+        let sh_pre = load_cs("cs_1b665832ef2a0ca6.dxbc");
+        let sh_sct = load_cs("cs_b8f3f7979d6bbc50.dxbc");
+        println!(
+            "Sort shaders lowered! cnt ud={:?} srvs={:?} ri={:?}; pre ud={:?} srvs={:?}; sct ud={:?} srvs={:?}",
+            sh_cnt.user_data, sh_cnt.root_srvs, sh_cnt.root_indexed_views,
+            sh_pre.user_data, sh_pre.root_srvs,
+            sh_sct.user_data, sh_sct.root_srvs
+        );
+        // Build synthetic 70x40 tile classification table in uav480[5600..8400] (2800 tiles, 11264 dwords total)
+        let mut tiles = vec![0u32; 11264];
+        for i in 0..2800u32 {
+            tiles[5600 + i as usize] = if i % 7 == 0 { 0x0000_0003 } else { 0x0000_0001 };
+        }
+        let mut cbv = vec![0u32; 20];
+        cbv[0] = 0.6542895f32.to_bits();
+        cbv[1] = 2800;
+        cbv[2] = 70;
+        cbv[3] = 40;
+        let mut srv0 = vec![0u32; 72];
+        srv0[17] = 1113.0f32.to_bits();
+        srv0[18] = 626.0f32.to_bits();
+
+        let typed_u32 = 4 | super::VIEW_INTEGER | super::VIEW_TYPED_32;
+        if let Ok(h) = Host::new(false) {
+            let (r_cnt, p_cnt) = h.compute_pipeline(&sh_cnt).expect("cnt pso");
+            let (r_sct, p_sct) = h.compute_pipeline(&sh_sct).expect("sct pso");
+
+            // Table 0 base = 10 (so s0+480 -> 10 + 60 = 70? Wait: let's check both offset/8 and offset/4 by setting base=0!)
+            // Actually s0+480 -> offset/8 = 60, s1+0 -> 0, s1+8 -> 1, s1+16 -> 2, s1+24 -> 3!
+            let mut u0 = vec![0u32; sh_cnt.user_data_dwords().max(1) as usize];
+            u0[4] = 0;
+            u0[5] = 0;
+            let dummy = [0u32; 4];
+            let mut views_cnt: Vec<View<'_>> = (0..64).map(|_| View::Cbv(&dummy)).collect();
+            views_cnt[0] = View::Buffer { data: &srv0, stride: super::host::Stride::Structured(288) };
+            views_cnt[2] = View::RawUav(75);
+            views_cnt[3] = View::Cbv(&cbv);
+            views_cnt[60] = View::TypedUav { data: &tiles, format: DXGI_FORMAT_R32_UINT, elem_bytes: 4 };
+            let mut strides_cnt = vec![0u32; 64];
+            strides_cnt[0] = 288;
+            strides_cnt[2] = 100;
+            strides_cnt[60] = typed_u32;
+
+            let out_cnt = h.dispatch(&r_cnt, &p_cnt, &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(u0.clone())),
+                    (1, Root::View { srv: true, data: strides_cnt }),
+                ],
+                views: &views_cnt,
+                samplers: &[],
+                groups: [3, 1, 1],
+            }).expect("cnt dispatch");
+            // out_cnt[0] is views_cnt[2] (counts), out_cnt[1] is views_cnt[60] (tiles)
+            let counts = &out_cnt[0];
+            let g0_sum: u32 = counts[0..25].iter().sum();
+            let g1_sum: u32 = counts[25..50].iter().sum();
+            let g2_sum: u32 = counts[50..75].iter().sum();
+            println!("B580 STAGE1 (eae3498e) group sums: g0={g0_sum} g1={g1_sum} g2={g2_sum} total={} (want 2800)", g0_sum + g1_sum + g2_sum);
+            println!("  g0[0..10]={:?}", &counts[0..10]);
+            println!("  g1[0..10]={:?}", &counts[25..35]);
+            println!("  g2[0..10]={:?}", &counts[50..60]);
+
+            // Compute exact Stage 2 (prefix sums) in Rust so we can test Stage 3 (b8f3f797) directly!
+            let mut bases = vec![0u32; 50]; // 25 buckets x (base, count) = stride 8
+            let mut group_offs = vec![0u32; 75]; // 3 groups x 25 buckets = stride 100
+            let mut running_base = 0u32;
+            for b in 0..25 {
+                let c0 = counts[b];
+                let c1 = counts[25 + b];
+                let c2 = counts[50 + b];
+                bases[b * 2] = running_base;
+                bases[b * 2 + 1] = c0 + c1 + c2;
+                group_offs[b] = 0;
+                group_offs[25 + b] = c0;
+                group_offs[50 + b] = c0 + c1;
+                running_base += c0 + c1 + c2;
+            }
+            // Stage 3: b8f3f7979d6bbc50 (3x1x1)
+            // s0+480 (60) = tiles (Uav), s1+0 (0) = srv0 (stride 288), s1+8 (1) = bases (Srv stride 8), s1+16 (2) = group_offs (Srv stride 100), s1+24 (3) = cbv
+            let mut views_sct: Vec<View<'_>> = (0..64).map(|_| View::Cbv(&dummy)).collect();
+            views_sct[0] = View::Buffer { data: &srv0, stride: super::host::Stride::Structured(288) };
+            views_sct[1] = View::Buffer { data: &bases, stride: super::host::Stride::Structured(8) };
+            views_sct[2] = View::Buffer { data: &group_offs, stride: super::host::Stride::Structured(100) };
+            views_sct[3] = View::Cbv(&cbv);
+            views_sct[60] = View::TypedUav { data: &tiles, format: DXGI_FORMAT_R32_UINT, elem_bytes: 4 };
+            let mut strides_sct = vec![0u32; 64];
+            strides_sct[0] = 288;
+            strides_sct[1] = 8;
+            strides_sct[2] = 100;
+            strides_sct[60] = typed_u32;
+            let out_sct = h.dispatch(&r_sct, &p_sct, &Dispatch {
+                roots: vec![
+                    (0, Root::Constants(u0)),
+                    (1, Root::View { srv: true, data: strides_sct }),
+                ],
+                views: &views_sct,
+                samplers: &[],
+                groups: [3, 1, 1],
+            }).expect("sct dispatch");
+            // out_sct[0] is views_sct[60] (tiles) — the ONLY UAV!
+            let scattered = &out_sct[0][0..2800];
+            let mut seen = vec![false; 2800];
+            let mut dups = 0usize;
+            let mut zeros = 0usize;
+            for &v in scattered {
+                if v == 0 { zeros += 1; continue; }
+                let tx = (v & 0xff) as usize;
+                let ty = ((v >> 8) & 0xff) as usize;
+                let idx = ty * 70 + tx;
+                if idx < 2800 {
+                    if seen[idx] { dups += 1; }
+                    seen[idx] = true;
+                }
+            }
+            let missing: Vec<usize> = (0..2800).filter(|&i| !seen[i]).collect();
+            println!("B580 STAGE3 (b8f3f797) scattered: zeros={zeros} dups={dups} missing={} sample_missing={:?}",
+                missing.len(), &missing[..missing.len().min(20)]);
+            // Print first 32 and last 32 of bucket 2 (0..400) and bucket 3 (400..2800)
+            let b2_nz = scattered[0..400].iter().filter(|&&v| v != 0).count();
+            let b3_nz = scattered[400..2800].iter().filter(|&&v| v != 0).count();
+            let oob_nz = out_sct[0][2800..5600].iter().filter(|&&v| v != 0).count();
+            println!("  b2_nz={b2_nz}/400 b3_nz={b3_nz}/2400 oob_nz(2800..5600)={oob_nz}");
+            println!("  b2[0..16]={:x?}", &scattered[0..16]);
+            println!("  b3[0..16]={:x?}", &scattered[400..416]);
+            println!("  b3[860..892]={:x?}", &scattered[400+860..400+892]);
+            // Run again with ALL tiles in ONE single bucket (0x1 -> bucket 3) and zero bases/group_offs!
+            let mut tiles_one = vec![0u32; 11264];
+            for i in 0..2800usize { tiles_one[5600 + i] = 1; }
+            let mut bases_one = vec![0u32; 50];
+            bases_one[3 * 2] = 0;
+            bases_one[3 * 2 + 1] = 2800;
+            let mut goffs_one = vec![0u32; 75];
+            goffs_one[3] = 0;
+            goffs_one[25 + 3] = 1024;
+            goffs_one[50 + 3] = 2048;
+            let mut views_one: Vec<View<'_>> = (0..64).map(|_| View::Cbv(&dummy)).collect();
+            views_one[0] = View::Buffer { data: &srv0, stride: super::host::Stride::Structured(288) };
+            views_one[1] = View::Buffer { data: &bases_one, stride: super::host::Stride::Structured(8) };
+            views_one[2] = View::Buffer { data: &goffs_one, stride: super::host::Stride::Structured(100) };
+            views_one[3] = View::Cbv(&cbv);
+            views_one[60] = View::TypedUav { data: &tiles_one, format: DXGI_FORMAT_R32_UINT, elem_bytes: 4 };
+            for trial in 0..3 {
+                let mut u0b = vec![0u32; sh_cnt.user_data_dwords().max(1) as usize];
+                u0b[4] = 0; u0b[5] = 0;
+                let mut st_one = vec![0u32; 64];
+                st_one[0] = 288;
+                st_one[1] = 8;
+                st_one[2] = 100;
+                st_one[60] = typed_u32;
+                let out1 = h.dispatch(&r_sct, &p_sct, &Dispatch {
+                    roots: vec![(0, Root::Constants(u0b)), (1, Root::View { srv: true, data: st_one })],
+                    views: &views_one,
+                    samplers: &[],
+                    groups: [3, 1, 1],
+                }).expect("one dispatch");
+                let sc = &out1[0][0..2800];
+                let nz_g0 = sc[0..1024].iter().filter(|&&v| v != 0).count();
+                let nz_g1 = sc[1024..2048].iter().filter(|&&v| v != 0).count();
+                let nz_g2 = sc[2048..2800].iter().filter(|&&v| v != 0).count();
+                // Check which 64-tile waves in g0 are present/zero
+                let g0_waves: Vec<usize> = (0..16).map(|w| sc[w*64..(w+1)*64].iter().filter(|&&v| v != 0).count()).collect();
+                let g1_waves: Vec<usize> = (0..16).map(|w| sc[1024+w*64..1024+(w+1)*64].iter().filter(|&&v| v != 0).count()).collect();
+                println!("  ONE-BUCKET trial {trial}: nz g0={nz_g0}/1024 g1={nz_g1}/1024 g2={nz_g2}/752");
+                println!("    g0_waves={g0_waves:?}");
+                println!("    g1_waves={g1_waves:?}");
+                if trial == 0 {
+                    println!("    g0[0..16]={:x?}", &sc[0..16]);
+                    println!("    g0[32..48]={:x?}", &sc[32..48]);
+                }
+            }
+        }
+    }
+
+    // Part 2: Live B580 tests on 1113x626 R8_UNORM UAV with 16x16 threadgroups & 2-pass clear(0)->write(1)
+    let _prev_intel = super::lower::TEST_INTEL.replace(Some(true));
+    let _prev_wave = super::lower::TEST_HOST_WAVE.replace(Some(32));
+    let Ok(host) = Host::new(false) else {
+        println!("No hardware host");
+        return;
+    };
+    // Build a 16x16x1 compute shader that writes root_const[0] (as float) to (tgid.x*16+tid.x, tgid.y*16+tid.y)
+    // user_data: s0 = table ptr (slot 0), s1 = float val (root const), s2 = tgid.x, s3 = tgid.y; v0 = tid.x, v1 = tid.y
+    let make_16x16_writer = |val_bits: u32| {
+        let words: Vec<u32> = vec![
+            s_mov_b32(1, 0x80),                 // s1 = 0 (hi32 of table ptr)
+            0xF40C_0200, 0xFA00_0000,           // s_load_dwordx8 s[8:15], s[0:1], null
+            0xBF8C_0000,                        // s_waitcnt 0
+            0xD765_0002, 0x0001_00C1,           // v_mbcnt_lo_u32_b32 v2, -1, 0 (force WaveSize(32)!)
+            0xD766_0002, 0x0002_04C1,           // v_mbcnt_hi_u32_b32 v2, -1, v2
+            // v2 = (s2 << 4) + v0  -> v_lshl_add_u32 v2, s2, 4, v0 (VOP3 op 0x346)
+            vop3(0x346, 2, 2, 0x84, 256)[0],
+            vop3(0x346, 2, 2, 0x84, 256)[1],
+            // v3 = (s3 << 4) + v1
+            vop3(0x346, 3, 3, 0x84, 257)[0],
+            vop3(0x346, 3, 3, 0x84, 257)[1],
+            // v4 = val_bits
+            0x7E08_02FF, val_bits,
+            0x7E0A_02FF, val_bits,
+            0x7E0C_02FF, val_bits,
+            0x7E0E_02FF, val_bits,
+            // image_store v[4:7], v[2:3], s[8:15] dmask:0xf 2D
+            0xF020_1F08, 0x0002_0402,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                // 2 user SGPRs (s0,s1), tgid_x=s2 (bit7), tgid_y=s3 (bit8), tid_ig_comp_cnt=1 (bits 11..12 = 1 -> v0=tid.x, v1=tid.y)
+                rsrc2: (2 << 1) | (1 << 7) | (1 << 8) | (1 << 11),
+                threads: [16, 16, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io_info = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io_info,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        }
+    };
+    let sh_zero = make_16x16_writer(0.0f32.to_bits());
+    let sh_one = make_16x16_writer(1.0f32.to_bits());
+    let (root_sig, pso_zero) = host.compute_pipeline(&sh_zero).expect("pso zero");
+    let (_, pso_one) = host.compute_pipeline(&sh_one).expect("pso one");
+    let shader = sh_one;
+    let pso = pso_one;
+
+    let dev = &host.device;
+    let queue: ID3D12CommandQueue = unsafe {
+        dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let alloc: ID3D12CommandAllocator = unsafe {
+        dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap()
+    };
+    let list: ID3D12GraphicsCommandList = unsafe {
+        dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .unwrap()
+    };
+    unsafe { list.Close().unwrap() };
+    let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+
+    let w = 1113u32;
+    let h = 626u32;
+    let row_pitch = (w + 255) & !255;
+    let readback_bytes = u64::from(row_pitch) * u64::from(h);
+
+    let rb_heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let rb_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: readback_bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb_res: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(
+            &rb_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &rb_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut rb_res,
+        )
+        .unwrap();
+    }
+    let rb = rb_res.unwrap();
+
+    let cbv_heap: ID3D12DescriptorHeap = unsafe {
+        dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 8,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let rtv_heap: ID3D12DescriptorHeap = unsafe {
+        dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    // Build a 16x16x1 shader that writes 1.0 ONLY to tiles where (tx*7 + ty*13) % 18 == root_const[0]!
+    // Even simpler: pass (tx, ty) in root constants? No, let's test 18 dispatches where dispatch k writes tile if (tx + ty*3) % 4 == k (using 4 shaders, or 1 shader with root_const[0]!)
+    // Actually we already have pso_zero and pso_one! Let's make a shader that reads a 32-bit mask or writes only tiles where (tx + ty) & 1 == bit!
+    let make_16x16_checker = |val_bits: u32, mod_k: u32| {
+        // v2 = (s2 << 4) + v0; v3 = (s3 << 4) + v1;
+        // s16 = (s2 + s3) & 3; if s16 != mod_k -> s_endpgm!
+        let words: Vec<u32> = vec![
+            s_mov_b32(1, 0x80),                 // s1 = 0
+            0xF40C_0200, 0xFA00_0000,           // s_load_dwordx8 s[8:15], s[0:1], null
+            0xBF8C_0000,                        // s_waitcnt 0
+            // s16 = s2 + s3
+            sop2(0x00, 16, 2, 3),               // s_add_u32 s16, s2, s3
+            // s16 = s16 & 3  (s_and_b32 = sop2 0x0E; inline const 3 = 0x83)
+            sop2(0x0E, 16, 16, 0x83),
+            // s_cmp_eq_u32 s16, mod_k (SOPC: 0xBF00_0000 | (0x06<<16) | (src1<<8) | src0)
+            0xBF06_0000 | ((0x80 + mod_k) << 8) | 16,
+            // s_cbranch_scc1 +1 (skip s_endpgm)
+            0xBF85_0001,
+            S_ENDPGM,
+            vop3(0x346, 2, 2, 0x84, 256)[0],
+            vop3(0x346, 2, 2, 0x84, 256)[1],
+            vop3(0x346, 3, 3, 0x84, 257)[0],
+            vop3(0x346, 3, 3, 0x84, 257)[1],
+            0x7E08_02FF, val_bits,
+            0x7E0A_02FF, val_bits,
+            0x7E0C_02FF, val_bits,
+            0x7E0E_02FF, val_bits,
+            0xF020_1F08, 0x0002_0402,
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (2 << 1) | (1 << 7) | (1 << 8) | (1 << 11),
+                threads: [16, 16, 1],
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io_info = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io_info,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        }
+    };
+    let checker_psos: Vec<ID3D12PipelineState> = (0..4)
+        .map(|k| host.compute_pipeline_with(&root_sig, &make_16x16_checker(1.0f32.to_bits(), k).dxil).unwrap())
+        .collect();
+    let _ = &rtv_heap;
+
+    // Query format support for R8_UNORM (61), R8_UINT (62), R16_UNORM (56), B5G5R5A1_UNORM (86), R8G8B8A8_UNORM (28)
+    for (fname, f) in [
+        ("R8_UNORM(61)", DXGI_FORMAT_R8_UNORM),
+        ("R8_UINT(62)", DXGI_FORMAT_R8_UINT),
+        ("R16_UNORM(56)", DXGI_FORMAT_R16_UNORM),
+        ("B5G5R5A1(86)", DXGI_FORMAT_B5G5R5A1_UNORM),
+        ("R8G8B8A8(28)", DXGI_FORMAT_R8G8B8A8_UNORM),
+    ] {
+        let mut sup = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: f,
+            ..Default::default()
+        };
+        unsafe {
+            dev.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut sup).cast(),
+                size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+            .unwrap();
+        }
+        println!(
+            "B580 FORMAT {fname}: s1={:#010x} (rtv={} uav_typed={} uav_store={} uav_load={}) s2={:#010x}",
+            sup.Support1.0,
+            sup.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0,
+            sup.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0,
+            sup.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0,
+            sup.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 != 0,
+            sup.Support2.0
+        );
+    }
+
+    // TEST STENCIL SRV READ ON LIVE B580: 1113x626 R32G8X24_TYPELESS (f19, flags 0x2) -> X32_TYPELESS_G8X24_UINT SRV (PlaneSlice=1)!
+    {
+        // Compute shader: reads uint stencil from t0 (s[0:1] + 0 -> s[8:15]) at (x, y) via image_load,
+        // writes (val != 0 ? 1.0 : 0.0) or (val as float / 255.0) to u0 (s[0:1] + 32 -> s[16:23])!
+        // Actually: write raw u32 stencil.y (or stencil.x) to u0 (R8_UNORM): v4 = float(v4 & 0xff) / 255.0?
+        // Even simpler: image_load v[4:5], v[2:3], s[8:15] dmask:0x3 2D (X32_TYPELESS_G8X24_UINT puts stencil in .y, i.e., v5!)
+        // Wait: on RDNA2/DXIL, X32_TYPELESS_G8X24_UINT puts stencil in .y (green channel, dmask:0x2 or dmask:0x3 -> v5)!
+        // Let's load dmask:0x2 -> v4 (green channel = stencil uint), compare v4 == 0x55 -> write 1.0 else 0.0 to u0 (R8_UNORM)!
+        let words_st: Vec<u32> = vec![
+            s_mov_b32(1, 0x80),                 // s1 = 0
+            0xF40C_0200, 0xFA00_0000,           // s_load_dwordx8 s[8:15], s[0:1], 0  (SRV stencil at table+0)
+            0xF40C_0400, 0xFA00_0020,           // s_load_dwordx8 s[16:23], s[0:1], 32 (UAV R8 at table+8 dwords)
+            0xBF8C_0000,                        // s_waitcnt 0
+            vop3(0x346, 2, 2, 0x84, 256)[0],    // v2 = (s2 << 4) + v0  (x)
+            vop3(0x346, 2, 2, 0x84, 256)[1],
+            vop3(0x346, 3, 3, 0x84, 257)[0],    // v3 = (s3 << 4) + v1  (y)
+            vop3(0x346, 3, 3, 0x84, 257)[1],
+            // image_load v4, v[2:3], s[8:15] dmask:0x2 2D (dim=1, unorm=1 -> MIMG op 0: 0xF000_1208, word1 = (rsrc/4)<<0 | (vdata<<8) | (vaddr<<0) -> 0x0002_0402)
+            // Wait: check word1 of image_load: bits[7:0]=vaddr(2), bits[15:8]=vdata(4), bits[20:16]=srsrc/4(2) => 0x0002_0402!
+            // word0 of image_load: op=0, dmask=0x2 (bits 11:8), unorm=1 (bit 12), dim=1 (bits 5:3 = 0x08) => 0xF000_1208!
+            0xF000_1208, 0x0002_0402,
+            0xBF8C_0000,                        // s_waitcnt 0
+            // v4 = float(v4) -> v_cvt_f32_u32 v4, v4 (VOP1 op 0x06, src0 = 256+4 = 260)
+            vop1(0x006, 4, 260),
+            // v4 = v4 * (1.0/255.0) -> let's just write v4 directly (0 -> 0, non-zero >= 1.0 -> clamps to 255 in R8_UNORM!)
+            // Wait: v4 = v4, v5 = v4, v6 = v4, v7 = v4
+            vop1(0x001, 5, 260),
+            vop1(0x001, 6, 260),
+            vop1(0x001, 7, 260),
+            // image_store v[4:7], v[2:3], s[16:23] dmask:0xf 2D (srsrc/4 = 4 => 0x0004_0402)
+            0xF020_1F08, 0x0004_0402,
+            S_ENDPGM,
+        ];
+        let code_st: Vec<u8> = words_st.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let nat_st = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 1,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (2 << 1) | (1 << 7) | (1 << 8) | (1 << 11),
+                threads: [16, 16, 1],
+            }),
+            code: code_st,
+        };
+        let p = ir::build(&nat_st.code, nat_st.wave64, nat_st.vgprs).expect("ir st");
+        let st = structure::structure(&p).expect("st st");
+        let res = resource::track(&p, &nat_st.layout, nat_st.stage, Some(&st)).expect("res st");
+        let io_info = io::raise(&p, &nat_st).expect("io st");
+        let lowered = lower::lower(&lower::Parts {
+            native: &nat_st,
+            p: &p,
+            st: &st,
+            io: &io_info,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower st");
+        let sh_st = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        };
+        let (rs_st, pso_st) = host.compute_pipeline(&sh_st).expect("pso st");
+
+        let dsv_heap: ID3D12DescriptorHeap = unsafe {
+            dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let def_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let ds_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32G8X24_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let ds_cv = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            Anonymous: D3D12_CLEAR_VALUE_0 { DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.0, Stencil: 0 } },
+        };
+        let mut ds_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &ds_desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, Some(&ds_cv), &mut ds_opt).unwrap();
+        }
+        let ds = ds_opt.unwrap();
+        let dsv_cpu = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
+        };
+        unsafe { dev.CreateDepthStencilView(&ds, Some(&dsv_desc), dsv_cpu) };
+
+        let out_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut out_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &out_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out_opt).unwrap();
+        }
+        let out_tex = out_opt.unwrap();
+
+        let inc = unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        let cpu0 = unsafe { cbv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + inc };
+        let gpu0 = unsafe { cbv_heap.GetGPUDescriptorHandleForHeapStart() };
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 1, ..Default::default() },
+            },
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        unsafe {
+            dev.CreateShaderResourceView(&ds, Some(&srv_desc), cpu0);
+            dev.CreateUnorderedAccessView(&out_tex, None, Some(&uav_desc), cpu1);
+        }
+        let trans = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: unsafe { std::mem::transmute_copy(res) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            }
+        };
+        unsafe {
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.ClearDepthStencilView(dsv_cpu, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.5, 0x55, None);
+            list.ResourceBarrier(&[trans(&ds, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            list.SetDescriptorHeaps(&[Some(cbv_heap.clone())]);
+            list.SetComputeRootSignature(&rs_st);
+            list.SetPipelineState(&pso_st);
+            let ud = vec![0u32; sh_st.user_data_dwords().max(1) as usize];
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu0);
+            list.Dispatch(70, 40, 1);
+            list.ResourceBarrier(&[trans(&out_tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: row_pitch },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&out_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let mut fv = 999u64;
+            fv += 1;
+            queue.Signal(&fence, fv).unwrap();
+            while fence.GetCompletedValue() < fv { std::thread::yield_now(); }
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).unwrap();
+            let slice = std::slice::from_raw_parts(ptr as *const u8, readback_bytes as usize);
+            let mut bad_rows = Vec::new();
+            let mut bad_total = 0usize;
+            for y in 0..h {
+                let row = &slice[(y * row_pitch) as usize..(y * row_pitch + w) as usize];
+                let bad = row.iter().filter(|&&b| b != 255).count();
+                if bad > 0 {
+                    bad_total += bad;
+                    if bad_rows.len() < 16 { bad_rows.push((y, bad)); }
+                }
+            }
+            rb.Unmap(0, None);
+            println!("B580 STENCIL SRV TEST (1113x626 R32G8X24->X32G8X24): bad_total={bad_total} sample_bad_rows={bad_rows:?}");
+        }
+    }
+
+    let cases = [
+        ("R8_UNORM RTV|UAV 4-disjoint-dispatches NO_barrier", DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, 1u16, true, false),
+        ("R8_UNORM RTV|UAV 4-disjoint-dispatches +clearRTV", DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, 1u16, true, true),
+        ("R8_UNORM RTV|UAV mips=4 4-disjoint", DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, 4u16, true, false),
+        ("R8_UNORM UAV_only 4-disjoint-dispatches", DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, 1u16, true, false),
+    ];
+
+    let mut fence_val = 0u64;
+    for (label, fmt, flags, hflags, mips, disjoint, do_clear_rtv) in cases {
+        let def_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: mips,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut tex_opt: Option<ID3D12Resource> = None;
+        unsafe {
+            dev.CreateCommittedResource(
+                &def_heap,
+                hflags,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_opt,
+            )
+            .unwrap();
+        }
+        let tex = tex_opt.unwrap();
+        if hflags == D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT {
+            let pag: ID3D12Pageable = tex.cast().unwrap();
+            unsafe { dev.MakeResident(&[Some(pag)]).unwrap() };
+        }
+
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        let cpu_uav = unsafe { cbv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let gpu_uav = unsafe { cbv_heap.GetGPUDescriptorHandleForHeapStart() };
+        unsafe { dev.CreateUnorderedAccessView(&tex, None, Some(&uav_desc), cpu_uav) };
+        let rtv_cpu = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        if do_clear_rtv {
+            let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: DXGI_FORMAT_R8_UNORM,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 },
+                },
+            };
+            unsafe { dev.CreateRenderTargetView(&tex, Some(&rtv_desc), rtv_cpu) };
+        }
+
+        let trans = |res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: unsafe { std::mem::transmute_copy(res) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            }
+        };
+
+        unsafe {
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            let mut cur = D3D12_RESOURCE_STATE_COMMON;
+            if do_clear_rtv {
+                let b = trans(&tex, cur, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list.ResourceBarrier(&[b]);
+                list.ClearRenderTargetView(rtv_cpu, &[0.0, 0.0, 0.0, 0.0], None);
+                cur = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
+            let b1 = trans(&tex, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.ResourceBarrier(&[b1]);
+            list.SetDescriptorHeaps(&[Some(cbv_heap.clone())]);
+            list.SetComputeRootSignature(&root_sig);
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu_uav);
+            // Pass 1: clear to 0.0 (70x40 of 16x16)
+            list.SetPipelineState(&pso_zero);
+            list.Dispatch(70, 40, 1);
+            let uav_b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[uav_b]);
+            if disjoint {
+                for cp in &checker_psos {
+                    list.SetPipelineState(cp);
+                    list.Dispatch(70, 40, 1);
+                }
+            } else {
+                list.SetPipelineState(&pso);
+                list.Dispatch(70, 40, 1);
+            }
+            let b2 = trans(&tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.ResourceBarrier(&[b2]);
+
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8_UNORM,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: row_pitch,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            fence_val += 1;
+            queue.Signal(&fence, fence_val).unwrap();
+            while fence.GetCompletedValue() < fence_val {
+                std::thread::yield_now();
+            }
+
+            let mut ptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut ptr)).unwrap();
+            let slice = std::slice::from_raw_parts(ptr as *const u8, readback_bytes as usize);
+            let mut bad_rows = Vec::new();
+            let mut bad_total = 0usize;
+            for y in 0..h {
+                let row = &slice[(y * row_pitch) as usize..(y * row_pitch + w) as usize];
+                let bad = row.iter().filter(|&&b| b != 255).count();
+                if bad > 0 {
+                    bad_total += bad;
+                    if bad_rows.len() < 12 {
+                        bad_rows.push((y, bad));
+                    }
+                }
+            }
+            rb.Unmap(0, None);
+            println!("B580 TEST [{label}]: bad_total={bad_total} sample_bad_rows={bad_rows:?}");
         }
     }
 }

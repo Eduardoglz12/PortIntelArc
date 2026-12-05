@@ -1921,7 +1921,7 @@ pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync
 /// Bytes per element and typed integer format bits of a buffer view, decoded
 /// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
 fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_TYPED_32};
     let Some((stride, raw, format)) = view_elements(view) else {
         return (None, 0);
     };
@@ -1933,11 +1933,16 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
+        let int = match format {
             3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
             4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
             _ => 0,
-        }
+        };
+        let typed_32 = match format {
+            2 | 3 | 4 | 6 | 7 | 8 | 16 | 17 | 18 | 41 | 42 | 43 => VIEW_TYPED_32,
+            _ => 0,
+        };
+        int | typed_32
     } else {
         0
     };
@@ -6499,16 +6504,23 @@ mod tests {
     /// strides; float, normalized, raw and structured ones are not.
     #[test]
     fn integer_typed_buffer_views_are_marked_in_the_table_of_strides() {
-        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED, VIEW_TYPED_32};
         // Format, dimension (buffer), first element, count, stride, counter, flags.
         let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
         assert_eq!(view_kind(&uav(12, 0, 0)), VIEW_INTEGER, "R16G16B16A16_UINT");
         assert_eq!(view_kind(&uav(59, 0, 0)), VIEW_INTEGER | VIEW_SIGNED, "R16_SINT");
         assert_eq!(view_kind(&uav(10, 0, 0)), 0, "R16G16B16A16_FLOAT");
         assert_eq!(view_kind(&uav(58, 0, 0)), 0, "R16_SNORM");
+        assert_eq!(view_kind(&uav(42, 0, 0)), VIEW_INTEGER | VIEW_TYPED_32, "R32_UINT");
+        assert_eq!(view_kind(&uav(43, 0, 0)), VIEW_INTEGER | VIEW_SIGNED | VIEW_TYPED_32, "R32_SINT");
+        assert_eq!(view_kind(&uav(41, 0, 0)), VIEW_TYPED_32, "R32_FLOAT");
+        assert_eq!(view_kind(&uav(17, 0, 0)), VIEW_INTEGER | VIEW_TYPED_32, "R32G32_UINT");
+        assert_eq!(view_kind(&uav(2, 0, 0)), VIEW_TYPED_32, "R32G32B32A32_FLOAT");
         assert_eq!(view_kind(&uav(39, 0, 1)), 0, "raw");
         assert_eq!(view_kind(&uav(0, 16, 0)), 0, "structured");
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
+        assert_eq!(view_stride(&uav(42, 0, 0)), Some(4));
+        assert_eq!(view_stride(&uav(2, 0, 0)), Some(16));
     }
 
     /// What may stand for a texture that is not there yet: one of its kind in

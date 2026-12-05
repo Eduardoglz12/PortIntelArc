@@ -1284,10 +1284,22 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMin`: below 32 (Intel Arc: 16 on Battlemage Xe2,
+/// 8 on Alchemist) tells the emitter to declare `WaveSize(32)` on compute
+/// shaders that use wave operations, 32-lane wave splits, or LDS so the
+/// compiler does not select SIMD16 behind our back. Mesh shaders never declare
+/// `WaveSize` in DXIL SM 6.6 (the validator forbids it outside compute/node).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
 thread_local! {
@@ -1433,10 +1445,18 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start,
+/// what it writes for the console's own hardware, the narrowest wave, and
+/// whether Intel Arc workarounds are active.
+pub fn host_settings() -> [u32; 6] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        host_min_wave(),
+        u32::from(host_intel()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1455,10 +1475,29 @@ pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on Intel Arc hardware
+/// ([`super::intel_float`]: bit-exact forms verified on Intel Arc B580 Xe2-HPG).
+pub fn set_host_intel(on: bool) {
+    HOST_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`host_intel`], for its thread only.
+    pub(super) static TEST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether Intel Arc host codegen is active ([`set_host_intel`]).
+pub(super) fn host_intel() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL.get() {
+        return on;
+    }
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The bits of [`super::rdna`] that count on this host.
@@ -1471,6 +1510,8 @@ pub(super) fn host_rdna() -> u32 {
         super::rdna_float()
     } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
         super::host_float()
+    } else if host_intel() {
+        super::intel_float()
     } else {
         0
     }
@@ -1504,10 +1545,20 @@ pub(super) fn host_max_wave() -> u32 {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+pub(super) fn host_min_wave() -> u32 {
+    #[cfg(test)]
+    if let Some(lanes) = TEST_HOST_MIN_WAVE.get() {
+        return lanes;
+    }
+    HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// A test's narrowest host wave size, for its thread only ([`set_host_min_wave`] is the process's).
+    pub(super) static TEST_HOST_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1900,7 +1951,7 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += 9 * pair_waves;
                 }
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if console_lanes || halves.is_some() || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
         }
@@ -2815,6 +2866,30 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        // On hosts whose narrowest wave is below 32 (Intel Arc: SIMD16 on Xe2,
+        // SIMD8 on Alchemist), IGC defaults to SIMD16 when no WaveSize is declared.
+        // Force WaveSize(32) on compute shaders (never mesh shaders: DXIL SM 6.6
+        // forbids `WaveSize` outside compute/node shaders, and mesh lowering is
+        // already wave-size-independent) that use wave operations, 32-lane
+        // wave-split LDS, or groupshared memory (console Wave32 shaders can rely
+        // on intra-wave32 lockstep LDS ordering without barriers) so IGC never
+        // silently runs them 16-wide; plain compute shaders stay unconstrained so
+        // Xe2 can pick optimal SIMD16.
+        if self.s.wave_size.is_none()
+            && self.s.threads.is_some()
+            && self.s.mesh.is_none()
+            && host_min_wave() > 0
+            && host_min_wave() < 32
+            && host_max_wave() >= 32
+            && super::force_wave32()
+            && (self.s.flags & flags::WAVE_OPS != 0
+                || self.halves.is_some()
+                || self.exchange.is_some()
+                || self.split_lds
+                || self.s.lds_dwords > 0)
+        {
+            self.s.wave_size = Some(32);
+        }
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
@@ -8313,6 +8388,54 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
+    /// On Intel Arc without raw twins (`host_intel() && raw_views() == 0`),
+    /// untyped raw/structured LSC ops compare byte offsets against a typed
+    /// buffer descriptor's `NumElements`, silently truncating accesses past
+    /// `NumElements / bytes` elements (e.g., `1/4` of an `R32_UINT` light
+    /// cluster grid). Returns an `i1` condition that holds when `src` names a
+    /// typed 32-bit-per-channel buffer view whose element size is `bytes`.
+    fn typed_32_view(&mut self, src: &Source, bytes: u32) -> Result<Option<V>, Why> {
+        if !host_intel() || super::shader::raw_views() != 0 {
+            return Ok(None);
+        }
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let mask = self
+            .s
+            .m
+            .i32(super::shader::VIEW_TYPED_32 | super::shader::VIEW_STRIDE_BITS);
+        let want = self.s.m.i32(super::shader::VIEW_TYPED_32 | bytes);
+        let masked = self.s.m.bin(c, Bin::And, word, mask);
+        Ok(Some(self.s.m.cmp(c, pred::EQ, masked, want)))
+    }
+
+    /// Converts byte offset `byte` into the element index of a typed
+    /// 32-bit-per-channel buffer view with `count` channels (`count * 4`
+    /// bytes per element).
+    fn typed_32_elem(&mut self, byte: V, count: u32) -> V {
+        let c = self.cur;
+        match count {
+            1 => {
+                let k = self.s.m.i32(2);
+                self.s.m.bin(c, Bin::LShr, byte, k)
+            }
+            2 => {
+                let k = self.s.m.i32(3);
+                self.s.m.bin(c, Bin::LShr, byte, k)
+            }
+            4 => {
+                let k = self.s.m.i32(4);
+                self.s.m.bin(c, Bin::LShr, byte, k)
+            }
+            _ => {
+                let k = self.s.m.i32(count * 4);
+                self.s.m.bin(c, Bin::UDiv, byte, k)
+            }
+        }
+    }
+
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`] for `ResourceHeap`,
     /// [`super::shader::SLOT_TABLE_STRIDES`] for `Table` when `allow_table`).
@@ -12715,22 +12838,6 @@ impl<'a> Lower<'a> {
         if let Some(op) = atomic {
             let d = data.as_ref().ok_or("buffer atomic data")?;
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
-            let (h, coords) = match index {
-                // A raw buffer (stride 1) read by index: the index is the byte.
-                Some(index) if used.is_some_and(|u| u.stride == 1) => {
-                    let byte = self.s.m.bin(c, Bin::Add, index, off);
-                    (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
-                }
-                Some(index) => {
-                    let stride = used.map_or(0, |u| u.stride);
-                    if stride < 4 || !stride.is_multiple_of(4) {
-                        return Err("a structured buffer of unknown stride");
-                    }
-                    let h = self.handle(site, src, false, (12 | u, stride))?;
-                    (h, [index, off, iu])
-                }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
-            };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
             };
@@ -12739,29 +12846,87 @@ impl<'a> Lower<'a> {
                 Some(v) if returns => self.i32_of(v)?,
                 _ => self.s.m.i32(0),
             };
-            let at = self.begin_guarded(guard);
-            let i32t = self.s.t.i32;
-            let r = if op == u32::MAX {
-                // cmpswap: data is (new, compare).
-                let mut args = vec![h];
-                args.extend(coords);
-                args.extend([vals[1], vals[0]]);
-                self.s.op(
-                    self.cur,
-                    "atomicCompareExchange.i32",
-                    Attr::NoUnwind,
-                    i32t,
-                    79,
-                    &args,
-                )
-            } else {
-                let mut args = vec![h, self.s.m.i32(op)];
-                args.extend(coords);
-                args.push(vals[0]);
-                self.s
-                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+            let raw_byte = match index {
+                Some(index) if used.is_some_and(|u| u.stride == 1) => {
+                    Some(self.s.m.bin(c, Bin::Add, index, off))
+                }
+                None => Some(off),
+                _ => None,
             };
-            let r = self.end_guarded(at, &[(r, old)])[0];
+            let typed_32 = match raw_byte {
+                Some(_) => self.typed_32_view(src, 4)?,
+                None => None,
+            };
+            let i32t = self.s.t.i32;
+            let emit_atomic = |l: &mut Self, h: V, coords: [V; 3]| {
+                if op == u32::MAX {
+                    // cmpswap: data is (new, compare).
+                    let mut args = vec![h];
+                    args.extend(coords);
+                    args.extend([vals[1], vals[0]]);
+                    l.s.op(
+                        l.cur,
+                        "atomicCompareExchange.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        79,
+                        &args,
+                    )
+                } else {
+                    let mut args = vec![h, l.s.m.i32(op)];
+                    args.extend(coords);
+                    args.push(vals[0]);
+                    l.s.op(l.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
+                }
+            };
+            let r = if let (Some(is_typed), Some(byte)) = (typed_32, raw_byte) {
+                let at = self.begin_guarded(guard);
+                let (then_b, else_b, join_b) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s
+                    .m
+                    .terminate(self.cur, Term::CondBr(is_typed, then_b, else_b));
+                self.cur = then_b;
+                let elem = self.typed_32_elem(byte, 1);
+                let ht = self.handle(site, src, false, (10 | u, 0x105))?;
+                let rt = emit_atomic(self, ht, [elem, iu, iu]);
+                let then_end = self.cur;
+                self.s.m.terminate(then_end, Term::Br(join_b));
+                self.cur = else_b;
+                let hr = self.handle(site, src, false, (11 | u, 0))?;
+                let rr = emit_atomic(self, hr, [byte, iu, iu]);
+                let else_end = self.cur;
+                self.s.m.terminate(else_end, Term::Br(join_b));
+                self.cur = join_b;
+                let r = self.s.m.phi(join_b, i32t);
+                self.s
+                    .m
+                    .set_phi(r, vec![(rt, then_end), (rr, else_end)]);
+                self.end_guarded(at, &[(r, old)])[0]
+            } else {
+                let (h, coords) = match index {
+                    // A raw buffer (stride 1) read by index: the index is the byte.
+                    Some(_) if raw_byte.is_some() => (
+                        self.handle(site, src, false, (11 | u, 0))?,
+                        [raw_byte.unwrap(), iu, iu],
+                    ),
+                    Some(index) => {
+                        let stride = used.map_or(0, |u| u.stride);
+                        if stride < 4 || !stride.is_multiple_of(4) {
+                            return Err("a structured buffer of unknown stride");
+                        }
+                        let h = self.handle(site, src, false, (12 | u, stride))?;
+                        (h, [index, off, iu])
+                    }
+                    None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                };
+                let at = self.begin_guarded(guard);
+                let r = emit_atomic(self, h, coords);
+                self.end_guarded(at, &[(r, old)])[0]
+            };
             if returns {
                 self.write(inst, Reg::V(reg), r, None);
             }
@@ -12805,6 +12970,65 @@ impl<'a> Lower<'a> {
                     wide.push(w);
                 }
                 vals = wide;
+            }
+            if !typed && !d16 {
+                let raw_byte = match index {
+                    Some(index) if used.is_some_and(|u| u.stride == 1) => {
+                        Some(self.s.m.bin(c, Bin::Add, index, off))
+                    }
+                    None => Some(off),
+                    _ => None,
+                };
+                if let Some(byte) = raw_byte
+                    && let Some(is_typed) = self.typed_32_view(src, count * 4)?
+                {
+                    let at = self.begin_guarded(guard);
+                    let (then_b, else_b, join_b) = (
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                        self.s.m.new_block(),
+                    );
+                    self.s
+                        .m
+                        .terminate(self.cur, Term::CondBr(is_typed, then_b, else_b));
+                    let void = self.s.t.void;
+                    self.cur = then_b;
+                    let elem = self.typed_32_elem(byte, count);
+                    let ht = self.handle(site, src, false, (10 | u, 0x409))?;
+                    let mut targs = vec![ht, elem, iu];
+                    for k in 0..4usize {
+                        if let Some(&x) = vals.get(k) {
+                            targs.push(self.as_float(x));
+                        } else {
+                            targs.push(self.s.m.f32(0));
+                        }
+                    }
+                    targs.push(self.s.m.i8(0xF));
+                    self.s
+                        .op(self.cur, "bufferStore.f32", Attr::NoUnwind, void, 69, &targs);
+                    let then_end = self.cur;
+                    self.s.m.terminate(then_end, Term::Br(join_b));
+                    self.cur = else_b;
+                    let hr = self.handle(site, src, false, (11 | u, 0))?;
+                    let mut rargs = vec![hr, byte, iu];
+                    rargs.extend(&vals);
+                    rargs.resize(3 + 4, iu);
+                    rargs.push(self.s.m.i8((1u8 << count) - 1));
+                    rargs.push(self.s.m.i32(4));
+                    self.s.op(
+                        self.cur,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        void,
+                        140,
+                        &rargs,
+                    );
+                    let else_end = self.cur;
+                    self.s.m.terminate(else_end, Term::Br(join_b));
+                    self.cur = join_b;
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
             }
             let mut args = Vec::new();
             let (op, name) = if typed {
@@ -12870,6 +13094,80 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
+        }
+        if !typed && !d16 {
+            let raw_byte = match index {
+                Some(index) if used.is_some_and(|u| u.stride == 1) => {
+                    Some(self.s.m.bin(c, Bin::Add, index, off))
+                }
+                None => Some(off),
+                _ => None,
+            };
+            if let Some(byte) = raw_byte
+                && let Some(is_typed) = self.typed_32_view(src, count * 4)?
+            {
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                if uav {
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                }
+                let (then_b, else_b, join_b) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s
+                    .m
+                    .terminate(self.cur, Term::CondBr(is_typed, then_b, else_b));
+                self.cur = then_b;
+                let elem = self.typed_32_elem(byte, count);
+                let ht = self.handle(site, src, false, (10 | u, 0x409))?;
+                let rt = self.s.op(
+                    self.cur,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[ht, elem, iu],
+                );
+                let mut tvals = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    let x = self.s.m.extract(self.cur, rt, k);
+                    tvals.push(self.as_int(x));
+                }
+                let then_end = self.cur;
+                self.s.m.terminate(then_end, Term::Br(join_b));
+                self.cur = else_b;
+                let mask = self.s.m.i8((1u8 << count) - 1);
+                let align = self.s.m.i32(4);
+                let hr = self.handle(site, src, false, (11 | u, 0))?;
+                let rr = self.s.op(
+                    self.cur,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[hr, byte, iu, mask, align],
+                );
+                let mut rvals = Vec::with_capacity(count as usize);
+                for k in 0..count {
+                    let x = self.s.m.extract(self.cur, rr, k);
+                    rvals.push(self.as_int(x));
+                }
+                let else_end = self.cur;
+                self.s.m.terminate(else_end, Term::Br(join_b));
+                self.cur = join_b;
+                for k in 0..count {
+                    let phi = self.s.m.phi(join_b, self.s.t.i32);
+                    self.s.m.set_phi(
+                        phi,
+                        vec![(tvals[k as usize], then_end), (rvals[k as usize], else_end)],
+                    );
+                    self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                }
+                return Ok(());
+            }
         }
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {

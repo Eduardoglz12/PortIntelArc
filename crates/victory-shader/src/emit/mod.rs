@@ -120,11 +120,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
+pub use lower::{host_settings, set_host_intel, set_host_max_wave, set_host_min_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_TYPED_32, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -367,6 +367,38 @@ pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna
 /// [`host_float`] when unset.
 pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
 
+/// On an Intel Arc host ([`set_host_intel`]): which of [`rdna`]'s forms are
+/// written as native instructions. Verified bit-for-bit on an Intel Arc B580
+/// (Xe2-HPG, driver 32.0.101.9175) with `valu_tests::host_forms_give_what_the_spelled_out_ones_give`:
+/// `MAX_MIN` and `LEGACY | ZERO_SIGN` match to the bit across all normal,
+/// subnormal, signed-zero, infinity and NaN cases; `MED3` preserves denormal
+/// `1e-40` against `0.0` where the console/spelled-out form flushes it to `0.0`,
+/// so `MED3` is left out of [`INTEL_FLOAT_DEFAULT`]. `VICTORY_INTEL_FLOAT`
+/// overrides the bitmask (`0` disables all).
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn intel_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_INTEL_FLOAT").ok();
+        parse_set(value.as_deref(), INTEL_FLOAT_DEFAULT, INTEL_FLOAT_ALL)
+    })
+}
+
+/// What [`intel_float`] may hold.
+pub const INTEL_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`intel_float`] when unset: bit-exact on Intel Arc B580 (Xe2-HPG).
+pub const INTEL_FLOAT_DEFAULT: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::ZERO_SIGN;
+
+/// On a host whose `WaveLaneCountMin < 32` (Intel Arc, where IGC defaults to
+/// SIMD16 unless `WaveSize(32)` is declared): force `WaveSize(32)` on compute
+/// and mesh shaders that use wave operations or 32-lane wave-split LDS.
+/// On by default; `VICTORY_FORCE_WAVE32=0` disables it.
+pub fn force_wave32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORCE_WAVE32").is_none_or(|v| v != "0"))
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -420,7 +452,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
         out.push(0);
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
+    out.extend_from_slice(&lower::host_min_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(u8::from(lower::host_intel()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());

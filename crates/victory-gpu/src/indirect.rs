@@ -274,12 +274,13 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// 2560x1440: in a captured frame 67,440 and 47,760 (the program
 /// 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first list lost
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
-/// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
-/// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
+/// is asked (its dispatch counts are 32 bits), and so do AMD cards and Intel
+/// Arc Battlemage (verified on Arc B580 Xe2: `intel_arc_b580_probe` ran all
+/// 70,000 indirect dispatch groups cleanly); D3D12 does not look at indirect
+/// counts. Other cards stay at 65,535.
+fn widest(wide_vendor: bool) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    if wide_vendor && on { 1 << 20 } else { 65_535 }
 }
 
 /// Whether `device` is an AMD card's.
@@ -287,7 +288,12 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     vendor(device) == Some(0x1002)
 }
 
-/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
+/// Whether `device` is an Intel card's (`0x8086`).
+pub(crate) fn intel(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x8086)
+}
+
+/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel).
 pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
@@ -311,7 +317,7 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device) || intel(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -4214,5 +4220,233 @@ void work() {
             least.push(runs[0].0);
         }
         assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
+    }
+
+    #[test]
+    #[ignore = "hardware capability probe for Intel Arc B580: run with --ignored --nocapture"]
+    fn intel_arc_b580_probe() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::{Interface, s};
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host device");
+            return;
+        };
+        let device = &host.device;
+        let vendor = super::vendor(device);
+        let driver = host.driver();
+        // SAFETY: plain DXGI and D3D12 feature queries on a live device.
+        unsafe {
+            let desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .ok();
+            if let Some(d) = desc {
+                let len = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                let name = String::from_utf16_lossy(&d.Description[..len]);
+                eprintln!(
+                    "ADAPTER: {name} vendor={:#x} device={:#x} vram_mb={} driver={driver:#x}",
+                    d.VendorId,
+                    d.DeviceId,
+                    d.DedicatedVideoMemory >> 20
+                );
+            } else {
+                eprintln!("ADAPTER: vendor={vendor:?} driver={driver:#x}");
+            }
+            let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o0).cast(), size_of_val(&o0) as u32);
+            let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32);
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_8 };
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32);
+            eprintln!(
+                "OPTIONS: binding_tier={} heap_tier={} wave_min={} wave_max={} highest_sm={:#x}",
+                o0.ResourceBindingTier.0, o0.ResourceHeapTier.0, o1.WaveLaneCountMin, o1.WaveLaneCountMax, sm.HighestShaderModel.0
+            );
+            for count in [1_000_000u32, 1 << 21, 1 << 22] {
+                let ok = device
+                    .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .is_ok();
+                eprintln!("HEAP {count}: {ok}");
+            }
+            eprintln!(
+                "TARGET_FORMATS: B5G5R5A1(86)->{} B4G4R4A4(115)->{} R9G9B9E5(67)->{}",
+                crate::resource::target_format(86),
+                crate::resource::target_format(115),
+                crate::resource::target_format(67),
+            );
+
+            // Probe ExecuteIndirect with ThreadGroupCountX = 70_000 (> 65_535).
+            let src = "RWByteAddressBuffer outbuf : register(u0); [numthreads(1,1,1)] void main() { uint old; outbuf.InterlockedAdd(0, 1, old); }";
+            let mut blob: Option<ID3DBlob> = None;
+            let mut err: Option<ID3DBlob> = None;
+            D3DCompile(
+                src.as_ptr().cast(),
+                src.len(),
+                s!("wide_probe"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut blob,
+                Some(&mut err),
+            )
+            .expect("D3DCompile");
+            let blob = blob.unwrap();
+            let bc = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let param = D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 1,
+                pParameters: &param,
+                ..Default::default()
+            };
+            let mut rs_blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None).unwrap();
+            let rs_blob = rs_blob.unwrap();
+            let rs_bytes = std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, rs_bytes).unwrap();
+            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&pso_desc).unwrap();
+            let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+            // Probe ID3D12PipelineLibrary store/serialize/load.
+            if let Ok(dev1) = device.cast::<ID3D12Device1>() {
+                let lib_ok = dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]).and_then(|lib| {
+                    lib.StorePipeline(windows::core::w!("probe_cs"), &pso)?;
+                    let sz = lib.GetSerializedSize();
+                    let mut buf = vec![0u8; sz];
+                    lib.Serialize(&mut buf)?;
+                    let lib2: ID3D12PipelineLibrary = dev1.CreatePipelineLibrary(&buf)?;
+                    let loaded_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
+                        ..Default::default()
+                    };
+                    let res: windows::core::Result<ID3D12PipelineState> =
+                        lib2.LoadComputePipeline(windows::core::w!("probe_cs"), &loaded_desc);
+                    let _ = std::mem::ManuallyDrop::into_inner(loaded_desc.pRootSignature);
+                    res.map(|_| sz)
+                });
+                eprintln!("PIPELINE_LIBRARY: {lib_ok:?}");
+            }
+
+            let make_buf = |heap_ty: D3D12_HEAP_TYPE, size: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let mut res: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_ty, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: size,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut res,
+                    )
+                    .unwrap();
+                res.unwrap()
+            };
+            let uav = make_buf(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            let zero = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let args = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let rb = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let mut p = std::ptr::null_mut();
+            zero.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+            zero.Unmap(0, None);
+
+            args.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write(p.cast::<[u32; 3]>(), [70_000, 1, 1]);
+            args.Unmap(0, None);
+
+            let arg_desc = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+            let sig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 12,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg_desc,
+                NodeMask: 0,
+            };
+            let mut csig: Option<ID3D12CommandSignature> = None;
+            device.CreateCommandSignature(&sig_desc, None, &mut csig).unwrap();
+            let csig = csig.unwrap();
+
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso)).unwrap();
+            list.CopyBufferRegion(&uav, 0, &zero, 0, 16);
+            let to_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(uav.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+                ..Default::default()
+            };
+            list.ResourceBarrier(&[to_uav]);
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRootUnorderedAccessView(0, uav.GetGPUVirtualAddress());
+            list.ExecuteIndirect(&csig, 1, &args, 0, None, 0);
+            let to_src = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(uav.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+                ..Default::default()
+            };
+            list.ResourceBarrier(&[to_src]);
+            list.CopyBufferRegion(&rb, 0, &uav, 0, 16);
+            list.Close().unwrap();
+
+            let cmd_list: ID3D12CommandList = list.cast().unwrap();
+            host.queue().ExecuteCommandLists(&[Some(cmd_list)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            host.queue().Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, ev).unwrap();
+            windows::Win32::System::Threading::WaitForSingleObject(ev, 5000);
+            let _ = windows::Win32::Foundation::CloseHandle(ev);
+
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let executed = std::ptr::read(p.cast::<u32>());
+            rb.Unmap(0, None);
+            eprintln!("INDIRECT_WIDE_70000: executed={executed} (wide_supported={})", executed == 70_000);
+        }
     }
 }

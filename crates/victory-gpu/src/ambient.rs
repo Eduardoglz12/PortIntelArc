@@ -261,6 +261,17 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// Whether the title's diffuse probe image is depth-filtered on the 160x90
+/// grid before `raise` (`VICTORY_AMBIENT_SMOOTH`; on by default, `0` restores
+/// per-pixel `max(was, found)`). With ray tracing off, the title's screen
+/// probes leave sparse 8x8 checkerboard tiles where individual probes hit or
+/// miss; depth-aware filtering smooths those blocks while keeping continuous
+/// outdoor sky light intact.
+fn smooth_probes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_AMBIENT_SMOOTH").is_some_and(|v| v == "0"))
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
@@ -268,6 +279,7 @@ const SOURCE: &str = r#"
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
+#define WAS_BASE (PX * PY * 3)
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -279,9 +291,29 @@ Texture2D<float> depth : register(t0);
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
+// Three a point: red, green and blue, each a mean and a direction; followed at
+// WAS_BASE by one float4 per point holding the depth-filtered title diffuse
+// probe light (`rgb`) and neighbor validity (`a`).
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+float3 unpack_r9g9b9e5(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+
+float3 clean_probe(float3 was) {
+    if (any(isnan(was)) || any(isinf(was)) || any(was < 0.0)) return 0.0;
+    // Magenta/violet garbage the probes' memory held (green far under red and
+    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+    // sheet of paper in a dark interior; not an AMD-only fault.
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) return 0.0;
+    // And the bluer kind of it (blue over 2.5x green and over red): left as
+    // a faint violet by the line above. The sky's light keeps green above
+    // 0.4x blue, sunsets keep blue low, so neither is touched.
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) return 0.0;
+    return was;
+}
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -443,11 +475,36 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef SMOOTH_WAS
+RWTexture2D<uint> light : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 2, 1)]
+void smooth_was(uint3 at : SV_DispatchThreadID) {
+    float2 size = float2(width, height);
+    int2 c_px = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
+    float cz = seen(c_px, size).z;
+    // Step across adjacent 8x8 screen-probe tiles so a 3x3 depth-aware filter
+    // dissolves isolated checkerboard probe hits/misses while keeping continuous
+    // outdoor sky light intact and respecting depth discontinuities.
+    float2 step_px = max(size / float2(PX, PY), float2(8.0, 8.0));
+    float3 sum_c = 0.0;
+    float sum_w = 0.0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 sp = clamp(c_px + int2(round(float2(dx, dy) * step_px)), int2(0, 0), int2(width - 1, height - 1));
+            float sz = seen(sp, size).z;
+            float w = 1.0 / (0.04 + abs(sz - cz) / max(cz, 0.01));
+            float3 col = clean_probe(unpack_r9g9b9e5(light[sp]));
+            sum_c += w * col;
+            sum_w += w;
+        }
+    }
+    points[WAS_BASE + at.y * PX + at.x] = float4(sum_c / max(sum_w, 1e-6), 1.0);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
-float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
-}
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
@@ -499,6 +556,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
+    float3 swas = 0;
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
@@ -509,6 +567,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
+        swas += w * points[WAS_BASE + q.y * PX + q.x].rgb;
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -516,17 +575,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0)) found = 0.0;
-    float3 was = unpack(light[p]);
-    if (any(isnan(was)) || any(isinf(was)) || any(was < 0.0)) was = 0.0;
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in a dark interior; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    // And the bluer kind of it (blue over 2.5x green and over red): left as
-    // a faint violet by the line above. The sky's light keeps green above
-    // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // In Resolve, `air` carries the probe-smoothing toggle (1.0 when `smooth_was`
+    // ran, 0.0 when `VICTORY_AMBIENT_SMOOTH=0`).
+    float3 was = (air > 0.5) ? (swas / sum) : clean_probe(unpack_r9g9b9e5(light[p]));
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -550,10 +601,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer and of the points' (3 directional + 1 smoothed
+/// probe float4 per 160x90 point).
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = 160 * 90 * 64;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -561,6 +613,7 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    smooth_was: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -593,6 +646,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let smooth_was = pipeline("SMOOTH_WAS", s!("smooth_was"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -603,6 +657,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        smooth_was,
         raise,
         air,
         reflect,
@@ -780,7 +835,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Resolve {
+        if smooth_probes() { 1.0f32 } else { 0.0 }.to_bits()
+    } else {
+        air().to_bits()
+    };
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -810,6 +869,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    if smooth_probes() {
+                        run(&pass.smooth_was, 20, 45, 1);
+                    }
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }

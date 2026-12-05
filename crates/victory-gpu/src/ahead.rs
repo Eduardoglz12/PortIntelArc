@@ -107,6 +107,7 @@ fn fill() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
         // SAFETY: this thread's own priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        crate::cores::run_in_background("memory pre-allocator");
     }
     // (The first buffer may be asked for while the host is still being set up.)
     let mut waited = 0;

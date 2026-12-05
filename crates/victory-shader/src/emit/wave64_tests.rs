@@ -1052,3 +1052,58 @@ fn a_lane_mask_kept_in_vgpr_lanes_comes_back_whole_in_both_halves() {
     }
     eprintln!("ran on the hardware device: the kept mask, both halves");
 }
+
+/// On Intel Arc (Xe2: min 16, max 32), compute shaders with wave operations
+/// declare `WaveSize(32)` so IGC does not default to SIMD16, while plain
+/// compute shaders stay unconstrained so Xe2 can use SIMD16.
+#[test]
+fn intel_min_wave_16_forces_wave32_only_for_wave_ops() {
+    // Plain compute shader (no wave ops): store v0 into buffer.
+    let plain = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0xE070_1000,
+            0x8002_0001, // buffer_store_dword v0, v1, s[8:11], 0 offen
+        ],
+        false,
+        64,
+    );
+    // Wave32 compute shader with wave readfirstlane (triggers WAVE_OPS).
+    let with_wave = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7E04_0500, // v_readfirstlane_b32 s2, v0
+            0x4A04_0002, // v_add_nc_u32 v2, s2, v0
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        false,
+        64,
+    );
+    let was_max = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_min = lower::TEST_HOST_MIN_WAVE.replace(Some(16));
+    let lower_one = |native: &NativeProgram| {
+        let p = crate::spill::build(native).expect("ir");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+        let io = io::raise(&p, native).expect("io");
+        lower::lower(&lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    };
+    let plain_l = lower_one(&plain);
+    let wave_l = lower_one(&with_wave);
+    lower::TEST_HOST_MIN_WAVE.set(was_min);
+    lower::TEST_HOST_WAVE.set(was_max);
+    assert_eq!(plain_l.wave_size, None, "plain CS stays unconstrained for Xe2 SIMD16");
+    assert_eq!(wave_l.wave_size, Some(32), "CS with wave ops must declare WaveSize(32) on min=16 hosts");
+}

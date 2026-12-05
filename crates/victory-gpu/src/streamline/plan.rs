@@ -11,6 +11,8 @@ use super::abi;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Dlaa,
+    UltraQualityPlus,
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
@@ -20,7 +22,9 @@ pub enum Mode {
 impl Mode {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
-            "dlaa" | "native" => Mode::Dlaa,
+            "dlaa" | "native" | "aa" => Mode::Dlaa,
+            "ultraqualityplus" | "ultra-quality-plus" | "ultra_quality_plus" | "uqp" => Mode::UltraQualityPlus,
+            "ultraquality" | "ultra-quality" | "ultra_quality" | "uq" => Mode::UltraQuality,
             "quality" => Mode::Quality,
             "balanced" => Mode::Balanced,
             "performance" => Mode::Performance,
@@ -32,6 +36,8 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Dlaa => "dlaa",
+            Mode::UltraQualityPlus => "ultraqualityplus",
+            Mode::UltraQuality => "ultraquality",
             Mode::Quality => "quality",
             Mode::Balanced => "balanced",
             Mode::Performance => "performance",
@@ -39,10 +45,12 @@ impl Mode {
         }
     }
 
-    /// The render size over the output size (DLSS's ratios).
+    /// The render size over the output size (DLSS / XeSS ratios).
     pub fn scale(self) -> f32 {
         match self {
             Mode::Dlaa => 1.0,
+            Mode::UltraQualityPlus => 1.0 / 1.3,
+            Mode::UltraQuality => 1.0 / 1.5,
             Mode::Quality => 2.0 / 3.0,
             Mode::Balanced => 0.58,
             Mode::Performance => 0.5,
@@ -55,7 +63,7 @@ impl Mode {
     pub fn ffx_mode(self) -> u8 {
         match self {
             Mode::Dlaa => 0,
-            Mode::Quality => 1,
+            Mode::UltraQualityPlus | Mode::UltraQuality | Mode::Quality => 1,
             Mode::Balanced => 2,
             Mode::Performance => 3,
             Mode::UltraPerformance => 4,
@@ -66,6 +74,7 @@ impl Mode {
     pub fn sl_mode(self) -> u32 {
         match self {
             Mode::Dlaa => abi::DLSS_DLAA,
+            Mode::UltraQualityPlus | Mode::UltraQuality => abi::DLSS_ULTRA_QUALITY,
             Mode::Quality => abi::DLSS_MAX_QUALITY,
             Mode::Balanced => abi::DLSS_BALANCED,
             Mode::Performance => abi::DLSS_MAX_PERFORMANCE,
