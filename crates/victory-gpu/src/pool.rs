@@ -30,14 +30,14 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// card's memory take [`texture_block`] instead.
 const BLOCK: u64 = 64 << 20;
 
-/// Default texture block size in card memory: 32 MiB on `<= 12 GiB` local VRAM
+/// Default texture block size in card memory: 16 MiB on `<= 12 GiB` local VRAM
 /// budgets (such as Intel Arc B580 12 GB or RTX 4070 12 GB) so partially-empty
-/// blocks drain and return to D3D12 with roughly half the internal
+/// blocks drain and return to D3D12 quickly with minimal internal
 /// fragmentation, 64 MiB ([`BLOCK`]) on larger cards or when unknown.
 fn default_texture_block(vram_budget: Option<u64>) -> u64 {
     const TWELVE_GIB: u64 = 12 << 30;
     match vram_budget {
-        Some(budget) if budget > 0 && budget <= TWELVE_GIB => 32 << 20,
+        Some(budget) if budget > 0 && budget <= TWELVE_GIB => 16 << 20,
         _ => BLOCK,
     }
 }
@@ -1098,8 +1098,8 @@ mod tests {
     #[test]
     fn twelve_gib_cards_use_smaller_packed_blocks() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(default_texture_block(Some(11 * GIB)), 32 << 20);
-        assert_eq!(default_texture_block(Some(12 * GIB)), 32 << 20);
+        assert_eq!(default_texture_block(Some(11 * GIB)), 16 << 20);
+        assert_eq!(default_texture_block(Some(12 * GIB)), 16 << 20);
         assert_eq!(default_texture_block(Some(16 * GIB)), BLOCK);
         assert_eq!(default_texture_block(None), BLOCK);
         assert!(default_pack(Some(11 * GIB)));

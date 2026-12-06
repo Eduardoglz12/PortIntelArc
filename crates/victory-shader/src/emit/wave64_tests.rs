@@ -1107,3 +1107,147 @@ fn intel_min_wave_16_forces_wave32_only_for_wave_ops() {
     assert_eq!(plain_l.wave_size, None, "plain CS stays unconstrained for Xe2 SIMD16");
     assert_eq!(wave_l.wave_size, Some(32), "CS with wave ops must declare WaveSize(32) on min=16 hosts");
 }
+
+/// A Wave64 compute shader whose threadgroup size is not a multiple of 32
+/// (e.g. `8x6x1 = 48`, as in the tiled shadow classifiers) runs on a Wave32
+/// host as one full 32-lane wave and one partial 16-lane wave. Regardless of
+/// which wave wins the LDS race in `wave_base()`, every thread `0..47` must
+/// claim a unique slot and never drop lanes `16..31`.
+#[test]
+fn non_multiple_of_32_wave64_group_covers_every_thread_on_wave32_host() {
+    // `threads = [8, 6, 1]` with 2D thread IDs (`rsrc2` tidig_comp_cnt = 1):
+    // `v0 = tid_x (0..7)`, `v1 = tid_y (0..5)`. Compute `flat = v1 * 8 + v0`
+    // and store `flat + 1` at `buf[flat]` (with `v_readfirstlane_b32` so
+    // `halves = Some(..)` is active and exercises `wave_base()`).
+    let mut prog = native_of(
+        &[
+            0x3406_0283, // v_lshlrev_b32 v3, 3, v1       (v1 * 8)
+            0x4A06_0700, // v_add_nc_u32 v3, v0, v3       (flat = tid_y * 8 + tid_x)
+            0x3408_0682, // v_lshlrev_b32 v4, 2, v3       (byte offset = flat * 4)
+            0x7E04_0503, // v_readfirstlane_b32 s2, v3
+            0x4A04_0681, // v_add_nc_u32 v2, 1, v3        (flat + 1)
+            0xE070_1000,
+            0x8002_0204, // buffer_store_dword v2, v4, s[8:11], 0 offen
+        ],
+        true,
+        48,
+    );
+    prog.io = StageIo::Cs(ComputeIo { rsrc2: 1 << 11, threads: [8, 6, 1] });
+    let p = crate::spill::build(&prog).expect("spill::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &prog.layout, prog.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &prog).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("empty container");
+    let was_max = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_min = lower::TEST_HOST_MIN_WAVE.replace(Some(16));
+    let shader = super::emit(&c, &prog, &p, &st, &io, &res);
+    lower::TEST_HOST_MIN_WAVE.set(was_min);
+    lower::TEST_HOST_WAVE.set(was_max);
+    let shader = shader.expect("emit 8x6x1 wave64->wave32");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let want: Vec<u32> = (1..=48).collect();
+    for trial in 0..8 {
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud.clone()))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("trial {trial} dispatch failed: {e}"));
+        assert_eq!(&out[0][..48], &want[..], "trial {trial}: missing or shifted threads in 8x6x1 group");
+        assert!(out[0][48..64].iter().all(|&x| x == 0), "trial {trial}: out-of-bounds write past 48");
+    }
+}
+
+#[test]
+fn wave32_lds_lane0_write_visible_without_barrier_on_host() {
+    // Wave32, threads = [4, 8, 1] (32 threads = 1 wave):
+    // Lane 0 writes (group_id + 1) to LDS[0] with NO s_barrier, then all 32 lanes read LDS[0]
+    // and store it to buf[group_id * 32 + flat].
+    let mut prog = native_of(
+        &[
+            0x3406_0282, // v_lshlrev_b32 v3, 2, v1
+            0x4A06_0700, // v_add_nc_u32 v3, v0, v3
+            0xD4C2_0000, 0x0002_0680, // v_cmp_eq_u32 s0, 0, v3
+            0xBE81_3C00, // s_and_saveexec_b32 s1, s0
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0x7E0A_0206, // v_mov_b32 v5, s6
+            0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+            0xD834_0000, 0x0000_0504, // ds_write_b32 v4, v5
+            0xBEFE_0301, // s_mov_b32 exec_lo, s1
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E08_0280, // v_mov_b32 v4, 0
+            0xD8D8_0000, 0x0600_0004, // ds_read_b32 v6, v4
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0x7E0E_0206, // v_mov_b32 v7, s6
+            0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+            0x4A0E_0F03, // v_add_nc_u32 v7, v3, v7
+            0x340E_0E82, // v_lshlrev_b32 v7, 2, v7
+            0xE070_1000, 0x8002_0607, // buffer_store_dword v6, v7, s[8:11], 0 offen
+        ],
+        false,
+        32,
+    );
+    // rsrc2: user_sgpr = 6 (bits 1..5) so tgid_x = s6 | tgid_x_en (bit 7) | tidig_comp_cnt = 1 (bit 11) | lds_size = 1 (bit 15)
+    prog.io = StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7) | (1 << 11) | (1 << 15), threads: [4, 8, 1] });
+    let p = crate::spill::build(&prog).expect("spill::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &prog.layout, prog.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &prog).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::Container::parse(&bytes).expect("empty container");
+    let was_max = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_min = lower::TEST_HOST_MIN_WAVE.replace(Some(16));
+    let was_intel = lower::TEST_INTEL.replace(Some(true));
+    let shader = super::emit(&c, &prog, &p, &st, &io, &res);
+    lower::TEST_INTEL.set(was_intel);
+    lower::TEST_HOST_MIN_WAVE.set(was_min);
+    lower::TEST_HOST_WAVE.set(was_max);
+    let shader = shader.expect("emit wave32 lds");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let groups = 256u32;
+    let mut roots = vec![(0, Root::Constants(ud))];
+    let table_base = 1 + shader.root_cbvs.len() as u32;
+    if let Some(pos) = shader.root_srvs.iter().position(|&s| s == super::SLOT_TABLE_STRIDES) {
+        roots.push((table_base + pos as u32, Root::View { srv: true, data: vec![4u32; 64] }));
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots,
+                views: &[View::RawUav(groups * 32)],
+                samplers: &[],
+                groups: [groups, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    let mut bad = 0usize;
+    for g in 0..groups as usize {
+        for l in 0..32 {
+            if out[0][g * 32 + l] != (g as u32 + 1) {
+                if bad < 16 {
+                    eprintln!("MISMATCH group={g} lane={l}: got {} want {}", out[0][g * 32 + l], g + 1);
+                }
+                bad += 1;
+            }
+        }
+    }
+    assert_eq!(bad, 0, "Wave32 LDS write by lane 0 not visible to all lanes without barrier ({bad} mismatches)");
+}
