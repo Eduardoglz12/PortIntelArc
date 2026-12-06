@@ -4581,10 +4581,33 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let group: u32 = match &self.x.native.io {
+            StageIo::Cs(cs) => cs.threads.iter().product(),
+            _ => 0,
+        };
+        let base = if group % 32 != 0 {
+            // A group whose size is not a multiple of 32 (e.g. 8x6x1 = 48) has one
+            // partial host wave (fewer than 32 active lanes). Give it the tail slot
+            // `group & !31` directly instead of letting it claim 32 slots from LDS.
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let ballot = self.s.op(e, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            let lo = self.s.m.extract(e, ballot, 0);
+            let all32 = self.s.m.i32(u32::MAX);
+            let full = self.s.m.cmp(e, pred::EQ, lo, all32);
+            let full_add = self.s.m.select(e, first, k32, zero);
+            let add = self.s.m.select(e, full, full_add, zero);
+            let ptr = self.s.m.element(e, lds, k);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            let claimed = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+            let tail = self.s.m.i32(group & !31);
+            self.s.m.select(e, full, claimed, tail)
+        } else {
+            let add = self.s.m.select(e, first, k32, zero);
+            let ptr = self.s.m.element(e, lds, k);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old])
+        };
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
