@@ -448,9 +448,94 @@ struct XefgLib {
 
 struct SrState {
     ctx: *mut c_void,
+    /// Persistent D3D12 pipeline library passed to `xessD3D12Init`; declared
+    /// before `_pipeline_blob` so the COM object drops while the backing bytes
+    /// are still alive.
+    pipeline_library: Option<ID3D12PipelineLibrary>,
+    _pipeline_blob: Vec<u8>,
     initialized: Option<([u32; 2], i32, u32)>,
     last_velocity_scale: Option<[f32; 2]>,
     last_jitter_scale: Option<[f32; 2]>,
+}
+
+fn xess_pipeline_cache_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("victory").join("cache").join("xess-pso.bin"))
+}
+
+fn open_xess_pipeline_library(device: &ID3D12Device) -> Option<(ID3D12PipelineLibrary, Vec<u8>)> {
+    let dev1: ID3D12Device1 = device.cast().ok()?;
+    if let Some(path) = xess_pipeline_cache_path()
+        && let Ok(bytes) = std::fs::read(&path)
+        && !bytes.is_empty()
+    {
+        // SAFETY: `bytes` is returned alongside the library and kept alive for
+        // its entire lifetime in `SrState`.
+        match unsafe { dev1.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&bytes) } {
+            Ok(lib) => {
+                tracing::info!(
+                    bytes = bytes.len(),
+                    path = %path.display(),
+                    "Intel XeSS-SR: pipeline library loaded from cache"
+                );
+                return Some((lib, bytes));
+            }
+            Err(e) => {
+                tracing::info!(
+                    error = %e,
+                    "Intel XeSS-SR: cached pipeline library rejected (driver/SDK changed); starting empty"
+                );
+            }
+        }
+    }
+    let mut out = std::ptr::null_mut();
+    // SAFETY: null pointer with zero length requests a fresh empty pipeline
+    // library; a successful call transfers one owned COM reference into `out`.
+    let hr = unsafe {
+        (Interface::vtable(&dev1).CreatePipelineLibrary)(
+            dev1.as_raw(),
+            std::ptr::null(),
+            0,
+            &ID3D12PipelineLibrary::IID,
+            &mut out,
+        )
+    };
+    if hr.is_ok() && !out.is_null() {
+        // SAFETY: `out` is a valid `ID3D12PipelineLibrary` returned by D3D12.
+        let lib = unsafe { ID3D12PipelineLibrary::from_raw(out) };
+        Some((lib, Vec::new()))
+    } else {
+        None
+    }
+}
+
+fn save_xess_pipeline_library(lib: &ID3D12PipelineLibrary) {
+    let Some(path) = xess_pipeline_cache_path() else {
+        return;
+    };
+    // SAFETY: live `ID3D12PipelineLibrary`.
+    let size = unsafe { lib.GetSerializedSize() };
+    if size == 0 {
+        return;
+    }
+    let mut bytes = vec![0u8; size];
+    // SAFETY: `bytes` has exact capacity `GetSerializedSize()`.
+    if let Err(e) = unsafe { lib.Serialize(&mut bytes) } {
+        tracing::warn!(error = %e, "Intel XeSS-SR: failed to serialize pipeline library");
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("bin.tmp");
+    if let Err(e) = std::fs::write(&tmp, &bytes) {
+        tracing::warn!(error = %e, path = %tmp.display(), "Intel XeSS-SR: failed to write pipeline cache");
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    tracing::info!(bytes = size, path = %path.display(), "Intel XeSS-SR: saved pipeline library cache");
 }
 
 // SAFETY: XeSS context is only accessed while holding `SR_STATE`'s mutex.
@@ -775,8 +860,14 @@ pub(crate) fn device_made(device: &ID3D12Device) {
                 // SAFETY: live XeSS context and thread-safe callback.
                 unsafe { set_log(ctx, abi::LOG_WARNING, Some(xess_log_cb)) };
             }
+            let (pipeline_library, _pipeline_blob) = match open_xess_pipeline_library(device) {
+                Some((lib, blob)) => (Some(lib), blob),
+                None => (None, Vec::new()),
+            };
             *SR_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(SrState {
                 ctx,
+                pipeline_library,
+                _pipeline_blob,
                 initialized: None,
                 last_velocity_scale: None,
                 last_jitter_scale: None,
@@ -1020,12 +1111,18 @@ pub(crate) fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> b
             buffer_heap_offset: 0,
             p_temp_texture_heap: std::ptr::null_mut(),
             texture_heap_offset: 0,
-            p_pipeline_library: std::ptr::null_mut(),
+            p_pipeline_library: state
+                .pipeline_library
+                .as_ref()
+                .map_or(std::ptr::null_mut(), Interface::as_raw),
         };
         // SAFETY: live XeSS context and valid init params.
         let code = unsafe { (xess.init)(state.ctx, &init_params) };
         if code != 0 {
             return fail(&format!("xessD3D12Init failed: {} ({code})", abi::result_name(code)));
+        }
+        if let Some(lib) = state.pipeline_library.as_ref() {
+            save_xess_pipeline_library(lib);
         }
         state.initialized = Some(want_key);
         state.last_velocity_scale = None;
@@ -1072,11 +1169,14 @@ pub(crate) fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> b
         p_descriptor_heap: std::ptr::null_mut(),
         descriptor_heap_offset: 0,
     };
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| "xess_sr execute".to_string());
     // SAFETY: live XeSS context, open D3D12 command list, and resources in required states.
     let code = unsafe { (xess.execute)(state.ctx, host.list.as_raw(), &exec_params) };
     if code != 0 {
         return fail(&format!("xessD3D12Execute failed: {} ({code})", abi::result_name(code)));
     }
+    host.mark_uav_dirty();
     drop(guard);
 
     crate::external::output_written(up.resources[OUTPUT].0);

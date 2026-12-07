@@ -214,10 +214,44 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
 
+/// With `VICTORY_GPU_TIMING`: direct compute dispatches grouped by total
+/// threadgroup count (`x * y * z`) into 7 buckets:
+/// `[1, 2..=4, 5..=16, 17..=64, 65..=256, 257..=1024, >1024]`, storing
+/// `(command_count, total_us)`.
+static DISPATCH_BUCKETS: Mutex<[(u64, u64); 7]> = Mutex::new([(0, 0); 7]);
+
+fn parse_dispatch_groups(op: &str) -> Option<u64> {
+    let rest = op.strip_prefix("dispatch ")?;
+    let dims = rest.split(' ').next()?;
+    let mut it = dims.split('x');
+    let x: u64 = it.next()?.parse().ok()?;
+    let y: u64 = it.next()?.parse().ok()?;
+    let z: u64 = it.next()?.parse().ok()?;
+    Some(x.saturating_mul(y).saturating_mul(z))
+}
+
+fn dispatch_bucket(groups: u64) -> usize {
+    match groups {
+        0..=1 => 0,
+        2..=4 => 1,
+        5..=16 => 2,
+        17..=64 => 3,
+        65..=256 => 4,
+        257..=1024 => 5,
+        _ => 6,
+    }
+}
+
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
     let us = (ms * 1e3) as u64;
+    if let Some(groups) = parse_dispatch_groups(op) {
+        let b = dispatch_bucket(groups);
+        let mut buckets = DISPATCH_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+        buckets[b].0 += 1;
+        buckets[b].1 += us;
+    }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
     e.0 += 1;
@@ -1358,6 +1392,44 @@ pub(crate) fn log(frames: f64) {
             all as f64 / 1e3 / frames,
             text.join(", ")
         );
+        let buckets = {
+            let mut g = DISPATCH_BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *g, [(0, 0); 7])
+        };
+        if buckets.iter().any(|b| b.0 > 0) {
+            const LABELS: [&str; 7] = ["1", "2-4", "5-16", "17-64", "65-256", "257-1024", ">1024"];
+            let parts: Vec<String> = LABELS
+                .iter()
+                .zip(buckets.iter())
+                .map(|(lbl, &(n, us))| format!("{lbl}: {:.2} ms ({:.0})", us as f64 / 1e3 / frames, n as f64 / frames))
+                .collect();
+            let small_us: u64 = buckets[0].1 + buckets[1].1 + buckets[2].1;
+            let small_n: u64 = buckets[0].0 + buckets[1].0 + buckets[2].0;
+            let tot_disp_us: u64 = buckets.iter().map(|b| b.1).sum();
+            let small_pct = if tot_disp_us > 0 { 100.0 * small_us as f64 / tot_disp_us as f64 } else { 0.0 };
+            tracing::info!(
+                "  the card's time by dispatch size (groups = x*y*z; <=16 grps = {:.2} ms / {:.1}% in {:.0} cmds): {}",
+                small_us as f64 / 1e3 / frames,
+                small_pct,
+                small_n as f64 / frames,
+                parts.join(", ")
+            );
+        }
+        let infra: Vec<String> = by
+            .iter()
+            .filter(|(w, _)| {
+                w.starts_with("indirect_clamp")
+                    || w.starts_with("card_hash")
+                    || w.starts_with("card_compare")
+                    || w.starts_with("xess_sr")
+                    || w.starts_with("alias ")
+                    || w.starts_with("twin ")
+            })
+            .map(|(w, (n, us, _))| format!("{w}: {:.2} ms ({:.1}x)", *us as f64 / 1e3 / frames, *n as f64 / frames))
+            .collect();
+        if !infra.is_empty() {
+            tracing::info!("  the card's time in victory-gpu infra (timing run): {}", infra.join(", "));
+        }
     }
     for (what, (n, us, longest)) in by.into_iter().take(40) {
         tracing::info!(

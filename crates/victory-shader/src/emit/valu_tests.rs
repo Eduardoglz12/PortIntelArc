@@ -2834,11 +2834,12 @@ fn probe_shadow_mask_stripes() {
             strides_cnt[2] = 100;
             strides_cnt[60] = typed_u32;
 
+            let mut roots_cnt = vec![(0, Root::Constants(u0.clone()))];
+            if !sh_cnt.root_srvs.is_empty() {
+                roots_cnt.push((1, Root::View { srv: true, data: strides_cnt }));
+            }
             let out_cnt = h.dispatch(&r_cnt, &p_cnt, &Dispatch {
-                roots: vec![
-                    (0, Root::Constants(u0.clone())),
-                    (1, Root::View { srv: true, data: strides_cnt }),
-                ],
+                roots: roots_cnt,
                 views: &views_cnt,
                 samplers: &[],
                 groups: [3, 1, 1],
@@ -2881,11 +2882,12 @@ fn probe_shadow_mask_stripes() {
             strides_sct[1] = 8;
             strides_sct[2] = 100;
             strides_sct[60] = typed_u32;
+            let mut roots_sct = vec![(0, Root::Constants(u0))];
+            if !sh_sct.root_srvs.is_empty() {
+                roots_sct.push((1, Root::View { srv: true, data: strides_sct }));
+            }
             let out_sct = h.dispatch(&r_sct, &p_sct, &Dispatch {
-                roots: vec![
-                    (0, Root::Constants(u0)),
-                    (1, Root::View { srv: true, data: strides_sct }),
-                ],
+                roots: roots_sct,
                 views: &views_sct,
                 samplers: &[],
                 groups: [3, 1, 1],
@@ -2940,8 +2942,12 @@ fn probe_shadow_mask_stripes() {
                 st_one[1] = 8;
                 st_one[2] = 100;
                 st_one[60] = typed_u32;
+                let mut roots_one = vec![(0, Root::Constants(u0b))];
+                if !sh_sct.root_srvs.is_empty() {
+                    roots_one.push((1, Root::View { srv: true, data: st_one }));
+                }
                 let out1 = h.dispatch(&r_sct, &p_sct, &Dispatch {
-                    roots: vec![(0, Root::Constants(u0b)), (1, Root::View { srv: true, data: st_one })],
+                    roots: roots_one,
                     views: &views_one,
                     samplers: &[],
                     groups: [3, 1, 1],

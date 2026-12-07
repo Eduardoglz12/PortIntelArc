@@ -80,6 +80,12 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    gpu_hits: AtomicU64,
+    last_hits: AtomicU64,
+    /// Lower bound on the asking after which every page of this copy has been
+    /// taken (0 if any page has not yet been copied). Enables lock-free O(1)
+    /// skip in [`Shadow::nothing_new_in`].
+    whole_copied_at: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -311,6 +317,8 @@ fn card_room_kept_on() -> bool {
 /// copies stay in the PC's memory for as long as the title keeps the
 /// buffers, so no room is kept for them any more.
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Title buffers turned down because `CARD_BYTES[0] + size > card_limits().1`.
+static CARD_CAP_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
@@ -470,6 +478,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_CAP_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        CARD_CAP_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
@@ -520,6 +530,7 @@ fn window_card_most() -> u64 {
 /// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 10 * 1024 => (mb * 18 / 100).min(2048),
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -574,8 +585,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    const WINDOW_HEADROOM: u64 = 768 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget.saturating_sub(WINDOW_HEADROOM)
     {
         return None;
     }
@@ -610,8 +622,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    const WINDOW_HEADROOM: u64 = 768 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget.saturating_sub(WINDOW_HEADROOM)
     {
         return None;
     }
@@ -2805,13 +2818,16 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    const WINDOW_HEADROOM: u64 = 768 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget.saturating_sub(WINDOW_HEADROOM)
     {
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        CARD_CAP_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        CARD_CAP_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
@@ -3613,9 +3629,191 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///   it through a slot made earlier;
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
+/// Logs active (<2s) vs total `L1` (GDDR6 card) and `L0` (PC RAM/PCIe) shadow
+/// buffers every 5 seconds so we can quantify PCIe traffic in Release runs.
+/// Number of hot L0 windows (>= 500 hits in the last 5s window) waiting for
+/// frequency-based promotion to L1 GDDR6.
+static HOT_L0_DEMAND: AtomicU64 = AtomicU64::new(0);
+
+/// Total hot L0 windows retired for promotion to L1 since start.
+static L0_PROMOTED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether frequency-based promotion of hot L0 windows to L1 GDDR6 is enabled
+/// (`VICTORY_L0_PROMOTE=0` disables it).
+fn l0_promote_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_L0_PROMOTE").is_none_or(|v| v != "0"))
+}
+
+fn log_l0_l1_telemetry() {
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_LOG.load(Ordering::Relaxed);
+    if now < last.saturating_add(5_000)
+        || LAST_LOG.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::with_capacity(map.len());
+    let (mut l1_cnt, mut l1_bytes) = (0u64, 0u64);
+    let (mut l0_cnt, mut l0_bytes) = (0u64, 0u64);
+    let (mut l0_lt64, mut l0_64_256, mut l0_ge256) = (0u64, 0u64, 0u64);
+    for entry in map.values() {
+        let Some(s) = entry.shadow.as_ref() else { continue };
+        if !seen.insert(Arc::as_ptr(s) as usize) {
+            continue;
+        }
+        if s.card.is_some() {
+            l1_cnt += 1;
+            l1_bytes += s.len;
+        } else {
+            l0_cnt += 1;
+            l0_bytes += s.len;
+            if s.len < (64 << 10) {
+                l0_lt64 += s.len;
+            } else if s.len < (256 << 10) {
+                l0_64_256 += s.len;
+            } else {
+                l0_ge256 += s.len;
+            }
+        }
+    }
+    drop(map);
+    let (mut w_l1_cnt, mut w_l1_bytes, mut w_l1_act_cnt, mut w_l1_act_bytes) = (0u64, 0u64, 0u64, 0u64);
+    let (mut w_l0_cnt, mut w_l0_bytes, mut w_l0_act_cnt, mut w_l0_act_bytes) = (0u64, 0u64, 0u64, 0u64);
+    let (mut w_l1_hits, mut w_l0_hits, mut l0_hot): (u64, u64, Vec<(u64, u64, u64)>) = (0, 0, Vec::new());
+    let mut hot_l0_demand = 0u64;
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut w_seen = std::collections::HashSet::with_capacity(loose.len());
+        for s in loose.values() {
+            if !w_seen.insert(Arc::as_ptr(s) as usize) {
+                continue;
+            }
+            let active = !crate::host::long_ago(s.used.load(Ordering::Relaxed), 2_000, 4);
+            let hits = s.gpu_hits.swap(0, Ordering::Relaxed);
+            s.last_hits.store(hits, Ordering::Relaxed);
+            if s.card.is_some() {
+                w_l1_cnt += 1;
+                w_l1_bytes += s.len;
+                if active {
+                    w_l1_act_cnt += 1;
+                    w_l1_act_bytes += s.len;
+                }
+                w_l1_hits += hits;
+            } else {
+                w_l0_cnt += 1;
+                w_l0_bytes += s.len;
+                if active {
+                    w_l0_act_cnt += 1;
+                    w_l0_act_bytes += s.len;
+                }
+                w_l0_hits += hits;
+                if hits > 0 {
+                    l0_hot.push((hits, s.start, s.len));
+                    if hits >= 500 {
+                        hot_l0_demand += 1;
+                    }
+                }
+            }
+        }
+    }
+    HOT_L0_DEMAND.store(hot_l0_demand, Ordering::Relaxed);
+    let cap_n = CARD_CAP_REFUSED[0].load(Ordering::Relaxed);
+    let cap_mb = CARD_CAP_REFUSED[1].load(Ordering::Relaxed) >> 20;
+    let room_n = CARD_REFUSED[0].load(Ordering::Relaxed);
+    let room_mb = CARD_REFUSED[1].load(Ordering::Relaxed) >> 20;
+    if l1_cnt + l0_cnt + w_l1_cnt + w_l0_cnt > 0 {
+        tracing::info!(
+            "shadow L1/L0: buffers L1={} MB ({} bufs), L0={} MB ({} bufs; <64K={} MB, 64-256K={} MB, >=256K={} MB); windows L1 active {}/{} MB ({}/{}), L0 active {}/{} MB ({}/{}); refused cap={} ({} MB) room={} ({} MB)",
+            l1_bytes >> 20,
+            l1_cnt,
+            l0_bytes >> 20,
+            l0_cnt,
+            l0_lt64 >> 20,
+            l0_64_256 >> 20,
+            l0_ge256 >> 20,
+            w_l1_act_bytes >> 20,
+            w_l1_bytes >> 20,
+            w_l1_act_cnt,
+            w_l1_cnt,
+            w_l0_act_bytes >> 20,
+            w_l0_bytes >> 20,
+            w_l0_act_cnt,
+            w_l0_cnt,
+            cap_n,
+            cap_mb,
+            room_n,
+            room_mb,
+        );
+    }
+    let total_hits = w_l1_hits + w_l0_hits;
+    if total_hits > 0 {
+        let dt_s = now.saturating_sub(last).max(1) as f64 / 1000.0;
+        l0_hot.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let l0_hot_mb: u64 = l0_hot.iter().map(|x| x.2).sum::<u64>() >> 20;
+        let target80 = (w_l0_hits as f64 * 0.80) as u64;
+        let (mut acc, mut k80, mut mb80) = (0u64, 0usize, 0u64);
+        for &(h, _, len) in &l0_hot {
+            if acc >= target80 && k80 > 0 {
+                break;
+            }
+            acc += h;
+            k80 += 1;
+            mb80 += len;
+        }
+        let top: Vec<String> = l0_hot
+            .iter()
+            .take(8)
+            .map(|&(h, start, len)| format!("{start:#x}({}MB:{:.0}/s)", len >> 20, h as f64 / dt_s))
+            .collect();
+        tracing::info!(
+            "shadow L0/L1 window hits: L1={:.0}/s ({:.1}%), L0={:.0}/s ({:.1}%) across {} hot L0 windows ({} MB); 80% of L0 hits in {} windows ({} MB); promoted={}; top L0: [{}]",
+            w_l1_hits as f64 / dt_s,
+            100.0 * w_l1_hits as f64 / total_hits as f64,
+            w_l0_hits as f64 / dt_s,
+            100.0 * w_l0_hits as f64 / total_hits as f64,
+            l0_hot.len(),
+            l0_hot_mb,
+            k80,
+            mb80 >> 20,
+            L0_PROMOTED.load(Ordering::Relaxed),
+            top.join(", "),
+        );
+    }
+}
+
+/// Resolves a title buffer resource (`This`) to its existing host `Shadow`
+/// copy without creating one, for targeted `UAVBarrier(shadow_buf)`.
+pub(crate) fn host_buffer_for(this: crate::object::This) -> Option<Arc<Shadow>> {
+    let (ptr, len) = crate::resource::buffer_bytes(this)?;
+    let start = ptr as u64;
+    if quick_find()
+        && let Some(s) = found(start, len)
+    {
+        return Some(s);
+    }
+    let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = map.get(&(start, this as usize))
+        && let Some(s) = entry.shadow.as_ref()
+    {
+        return Some(s.clone());
+    }
+    map.range(..=(start, usize::MAX))
+        .rev()
+        .take(8)
+        .find_map(|(&(s_start, _), e)| {
+            (s_start <= start && e.end >= start + len)
+                .then(|| e.shadow.clone())
+                .flatten()
+        })
+}
+
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    log_l0_l1_telemetry();
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
     let gone: Vec<Arc<Shadow>> = {
@@ -3626,15 +3824,66 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
+        let window_most = window_card_most();
+        let card_bytes = WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+        let card_window_tight = window_most > 0 && card_bytes > window_most / 100 * 85;
+        let hot_demand = if l0_promote_on() && window_most > 0 {
+            HOT_L0_DEMAND.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let mut idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                let limit_ms = if card_window_tight && s.card.is_some() {
+                    if hot_demand > 0 && s.last_hits.load(Ordering::Relaxed) <= 25 {
+                        idle_ms.min(1_000)
+                    } else {
+                        idle_ms.min(3_000)
+                    }
+                } else {
+                    idle_ms
+                };
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
             .collect();
+        // Frequency-based L0 -> L1 promotion: when hot L0 windows exist and L1 has
+        // headroom (including what cold L1 evictions above are about to free),
+        // retire up to 8 unreferenced hot L0 windows so their very next lookup in
+        // `loose()` allocates them directly in L1 GDDR6 at 0 extra VRAM cost.
+        if hot_demand > 0 {
+            let freeing_l1: u64 = idle
+                .iter()
+                .filter_map(|k| map.get(k))
+                .filter(|s| s.card.is_some())
+                .map(|s| s.len)
+                .sum();
+            let mut headroom = window_most.saturating_sub(card_bytes.saturating_sub(freeing_l1));
+            if headroom >= (4 << 20) {
+                let mut promote: Vec<(u64, (u64, u64), u64)> = map
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.card.is_none()
+                            && s.last_hits.load(Ordering::Relaxed) >= 500
+                            && Arc::strong_count(s) == 1
+                            && crate::host::references(&s.buffer) == 1
+                            && !s.writes_pending()
+                    })
+                    .map(|(&k, s)| (s.last_hits.load(Ordering::Relaxed), k, s.len))
+                    .collect();
+                promote.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                for (_, k, len) in promote.into_iter().take(8) {
+                    if len <= headroom {
+                        headroom -= len;
+                        idle.push(k);
+                        L0_PROMOTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
@@ -3769,6 +4018,7 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_hits.fetch_add(1, Ordering::Relaxed);
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3801,6 +4051,9 @@ impl Shadow {
             merging: RwLock::default(),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
+            gpu_hits: AtomicU64::new(0),
+            last_hits: AtomicU64::new(0),
+            whole_copied_at: AtomicU64::new(0),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
@@ -3834,6 +4087,7 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_hits.fetch_add(1, Ordering::Relaxed);
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4688,8 +4942,26 @@ impl Shadow {
         {
             return false;
         }
+        let min_at = self.whole_copied_at.load(Ordering::Acquire);
+        if min_at != 0 && crate::watch::nothing_new_since(j, from, to, min_at) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
+        let ranged = Self::ranged_in(&copied.ranged, from, to);
+        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, ranged);
+        if same && copied.pages.len() <= 64 {
+            let whole_r = Self::ranged_in(&copied.ranged, start, end);
+            let min_p = copied.pages.iter().copied().min().unwrap_or(0).max(whole_r);
+            if min_p > min_at {
+                self.whole_copied_at.fetch_max(min_p, Ordering::Release);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4862,6 +5134,9 @@ impl Shadow {
             copied.ranged[0] = (from, to, now);
             if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
                 copied.ranged[1] = (from, to, now);
+            }
+            if from <= self.start as usize && to >= (self.start + self.len) as usize {
+                self.whole_copied_at.fetch_max(now, Ordering::Release);
             }
         }
         drop(copied);
@@ -6299,6 +6574,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if shadow.used.load(Ordering::Relaxed) != now {
             shadow.used.store(now, Ordering::Relaxed);
         }
+        shadow.gpu_hits.fetch_add(1, Ordering::Relaxed);
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
         }
@@ -6975,8 +7251,8 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
-        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 2021);
+        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 2048);
     }
 
     /// An ask that may take any window takes the longest that holds all of

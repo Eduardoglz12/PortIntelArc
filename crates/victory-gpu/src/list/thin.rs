@@ -729,8 +729,25 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    // Classify while the title's `D3D12_BARRIER_GROUP` pointers are live on
+    // the recording thread: 0=None, 1=Global(Buffer), 2=Global(Global),
+    // 3=Global(Unknown), 4=Textures(n, [This; n]).
+    // SAFETY: title passed `count` `D3D12_BARRIER_GROUP` entries.
+    match unsafe { super::classify_barrier_groups(count, groups) } {
+        super::GroupNeed::None => front(this).put(BARRIER_GROUPS, &[0]),
+        super::GroupNeed::Global(super::GlobalWhy::Buffer) => front(this).put(BARRIER_GROUPS, &[1]),
+        super::GroupNeed::Global(super::GlobalWhy::Global) => front(this).put(BARRIER_GROUPS, &[2]),
+        super::GroupNeed::Global(super::GlobalWhy::Unknown) => front(this).put(BARRIER_GROUPS, &[3]),
+        super::GroupNeed::Resources(res) => front(this).put_with(
+            BARRIER_GROUPS,
+            &[4, res.len() as u64],
+            &[bytes_of(res.as_ptr(), res.len())],
+        ),
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -911,7 +928,26 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let need = match n {
+                    0 => super::GroupNeed::None,
+                    1 => super::GroupNeed::Global(super::GlobalWhy::Buffer),
+                    2 => super::GroupNeed::Global(super::GlobalWhy::Global),
+                    4 => {
+                        let len = w.get(1).copied().unwrap_or(0) as usize;
+                        let ptr: *const This = at(w, 2, len);
+                        // SAFETY: `len` `This` pointers recorded inline by `barrier_groups`.
+                        let texs = if ptr.is_null() || len == 0 {
+                            Vec::new()
+                        } else {
+                            unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+                        };
+                        super::GroupNeed::Resources(texs)
+                    }
+                    _ => super::GroupNeed::Global(super::GlobalWhy::Unknown),
+                };
+                super::apply_barrier_groups(list, need);
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

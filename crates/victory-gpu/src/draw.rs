@@ -3949,6 +3949,7 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.mark_uav_dirty();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4543,6 +4544,12 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            if p.stages
+                .iter()
+                .any(|s| s.translated().stores || s.translated().used.iter().any(|u| u.kind == ResourceType::Uav))
+            {
+                list.mark_uav_dirty();
+            }
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5049,6 +5056,13 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if pipeline.is_some_and(|p| {
+                p.stages
+                    .iter()
+                    .any(|s| s.translated().stores || s.translated().used.iter().any(|u| u.kind == ResourceType::Uav))
+            }) {
+                list.mark_uav_dirty();
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5261,6 +5275,13 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if pipeline.is_some_and(|p| {
+                p.stages
+                    .iter()
+                    .any(|s| s.translated().stores || s.translated().used.iter().any(|u| u.kind == ResourceType::Uav))
+            }) {
+                list.mark_uav_dirty();
+            }
             self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5337,6 +5358,8 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| "indirect_clamp batch".to_string());
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
@@ -5506,6 +5529,8 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| "indirect_clamp dispatch".to_string());
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
@@ -5622,6 +5647,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                list.mark_uav_dirty();
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

@@ -87,6 +87,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// Native 16-bit integer or half-precision floating-point operations.
+    pub native_16bit: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -237,6 +239,7 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    changed |= self.coalesce_blocks();
                 }
                 if !changed {
                     break;
@@ -658,12 +661,19 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.int_const(ty, i64::from(bits as i16)))
                             }
                             _ => None,
                         }
@@ -694,8 +704,56 @@ impl Module {
         }
     }
 
+    /// Marks instruction indices that produce handles to Victory's
+    /// host-populated immutable root SRVs (`SLOT_STRIDES = 255`,
+    /// `SLOT_TABLE_STRIDES = 252`, `SLOT_MEMORY = 254` in `ROOT_CBV_SPACE = 1`,
+    /// class `0` SRV), whose `rawBufferLoad`s never alias any shader store.
+    fn immutable_handles(&self) -> Vec<bool> {
+        let n = self.insts.len();
+        let mut immutable = vec![false; n];
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            if self.funcs[*f as usize].name == "dx.op.createHandleFromBinding"
+                && let Some(V::Const(c)) = args.get(1)
+                && let Const::Aggregate(fields) = &self.consts[*c as usize].1
+                && fields.len() == 4
+                && let (
+                    Const::Int(reg),
+                    Const::Int(reg_hi),
+                    Const::Int(space),
+                    Const::Int(class),
+                ) = (
+                    &self.consts[fields[0] as usize].1,
+                    &self.consts[fields[1] as usize].1,
+                    &self.consts[fields[2] as usize].1,
+                    &self.consts[fields[3] as usize].1,
+                )
+                && *space == 1
+                && *class == 0
+                && *reg == *reg_hi
+                && matches!(*reg, 252 | 254 | 255)
+            {
+                immutable[i] = true;
+            }
+        }
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            if self.funcs[*f as usize].name == "dx.op.annotateHandle"
+                && let Some(V::Inst(src)) = args.get(1)
+                && immutable[*src as usize]
+            {
+                immutable[i] = true;
+            }
+        }
+        immutable
+    }
+
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    fn class(&self, effects: &[Effect], immutable: &[bool], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -719,7 +777,19 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let eff = effects[*f as usize];
+                if eff == Effect::Reads
+                    && let Some(V::Inst(h)) = args.get(1)
+                    && immutable[*h as usize]
+                    && self.funcs[*f as usize]
+                        .name
+                        .starts_with("dx.op.rawBufferLoad")
+                {
+                    return Effect::Pure;
+                }
+                eff
+            }
         }
     }
 
@@ -757,6 +827,7 @@ impl Module {
             return false;
         }
         let effects = self.effects();
+        let immutable = self.immutable_handles();
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -894,7 +965,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(&effects, &immutable, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -997,7 +1068,58 @@ impl Module {
         true
     }
 
-    /// Whether instruction `i` must stay whatever reads it.
+    /// Merges trivial unconditional fallthrough blocks (`b: br s` where `s` has
+    /// `b` as its sole reachable predecessor and has no phis) into `b`.
+    fn coalesce_blocks(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let reached = self.reached();
+            let mut pred_count = vec![0usize; self.blocks.len()];
+            for (b, blk) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &s in successors(blk.term).iter() {
+                    pred_count[s] += 1;
+                }
+            }
+            let mut merged = false;
+            for b in 0..self.blocks.len() {
+                if !reached[b] {
+                    continue;
+                }
+                let Some(Term::Br(s)) = self.blocks[b].term else {
+                    continue;
+                };
+                if s == b || s == 0 || pred_count[s] != 1 || !self.blocks[s].phis.is_empty() {
+                    continue;
+                }
+                let next_term = self.blocks[s].term;
+                let mut tail = std::mem::take(&mut self.blocks[s].body);
+                self.blocks[b].body.append(&mut tail);
+                self.blocks[b].term = next_term;
+                self.blocks[s].term = None;
+                for &succ in successors(next_term).iter() {
+                    for &p in &self.blocks[succ].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                            for (_, from) in incoming.iter_mut() {
+                                if *from == s {
+                                    *from = b;
+                                }
+                            }
+                        }
+                    }
+                }
+                merged = true;
+                any = true;
+                break;
+            }
+            if !merged {
+                break;
+            }
+        }
+        any
+    }
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
@@ -1058,6 +1180,8 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let native16 =
+            |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1086,7 +1210,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.native_16bit |= native16(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -1111,6 +1240,176 @@ impl Module {
             }
         }
         u
+    }
+
+    /// Whether the module contains any wave or quad intrinsic whose semantics
+    /// depend on the hardware wave width.
+    ///
+    /// Every wave/quad intrinsic except `waveReadLaneFirst` is wave-size-dependent
+    /// (including `waveIsFirstLane`, `waveAnyTrue`, `waveAllTrue`, `waveActiveBallot`,
+    /// `waveGetLaneIndex`, `wavePrefix*`, `waveReadLaneAt`, `quad*`).
+    /// `waveReadLaneFirst` is only treated as wave-size-independent when all of
+    /// its transitive uses stay within descriptor/waterfall indexing
+    /// (`createHandleFromHeap`, `SLOT_STRIDES`/`SLOT_TABLE_STRIDES`/`SLOT_MEMORY`
+    /// loads, or waterfall comparisons) — never when its value flows into
+    /// shader data outputs/stores (e.g. `v_readfirstlane_b32(tid)`).
+    pub(crate) fn has_wave_size_dependent_ops(&self) -> bool {
+        let reached = self.reached();
+        let mut rfl_insts: Vec<u32> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let Op::Call(f, _) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                let name = self.funcs[*f as usize].name.as_str();
+                let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if name.starts_with("quad") {
+                    return true;
+                }
+                if name.starts_with("wave") {
+                    if name.starts_with("waveReadLaneFirst") {
+                        rfl_insts.push(i);
+                    } else {
+                        return true;
+                    }
+                }
+            }
+        }
+        if rfl_insts.is_empty() {
+            return false;
+        }
+        // Helper: returns true if `v` is provably wave-uniform (depends only on
+        // constants, `groupId`, `cbufferLoadLegacy`, uniform `rawBufferLoad`,
+        // and pure ops over uniform values — never `threadId`, `threadIdInGroup`,
+        // `flattenedThreadIdInGroup`, `waveGetLaneIndex`, LDS loads, or phis).
+        let is_uniform = |root: V| -> bool {
+            let mut bstack = vec![root];
+            let mut bseen: Vec<u32> = Vec::new();
+            while let Some(v) = bstack.pop() {
+                let V::Inst(id) = v else { continue };
+                if bseen.contains(&id) {
+                    continue;
+                }
+                if bseen.len() >= 128 {
+                    return false;
+                }
+                bseen.push(id);
+                match &self.insts[id as usize].op {
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
+                        for_each_operand(&self.insts[id as usize].op, |op| bstack.push(op));
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        if name == "groupId.i32"
+                            || name.starts_with("cbufferLoadLegacy")
+                            || name.starts_with("createHandleFromBinding")
+                            || name == "createHandleFromHeap"
+                            || name == "annotateHandle"
+                            || name.starts_with("getDimensions")
+                            || name.starts_with("rawBufferLoad")
+                            || name.starts_with("bufferLoad")
+                            || name.starts_with("unary")
+                            || name.starts_with("binary")
+                            || name.starts_with("tertiary")
+                            || name.starts_with("legacyF")
+                            || name.starts_with("waveReadLaneFirst")
+                        {
+                            for &a in args {
+                                bstack.push(a);
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        };
+        // Filter out `waveReadLaneFirst(src)` whose `src` is already uniform:
+        // those return the exact same value on SIMD16 and SIMD32.
+        let mut non_uniform_rfl = Vec::new();
+        for r in rfl_insts {
+            if let Op::Call(_, args) = &self.insts[r as usize].op
+                && args.get(1).is_some_and(|&src| is_uniform(src))
+            {
+                continue;
+            }
+            non_uniform_rfl.push(r);
+        }
+        if non_uniform_rfl.is_empty() {
+            return false;
+        }
+        // Build reverse use-list over reached instructions.
+        let mut uses: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        uses[src as usize].push(i);
+                    }
+                });
+            }
+        }
+        let immutable = self.immutable_handles();
+        let mut seen = vec![false; self.insts.len()];
+        let mut stack = non_uniform_rfl;
+        for &r in &stack {
+            seen[r as usize] = true;
+        }
+        while let Some(u) = stack.pop() {
+            for &user in &uses[u as usize] {
+                let op = &self.insts[user as usize].op;
+                match op {
+                    // Safe terminal sinks: bindless handle creation, immutable
+                    // stride/memory table loads, and waterfall equality checks.
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        if name == "createHandleFromHeap" {
+                            continue;
+                        }
+                        if name.starts_with("rawBufferLoad")
+                            && let Some(V::Inst(h)) = args.get(1)
+                            && immutable[*h as usize]
+                        {
+                            continue;
+                        }
+                        // Allow clamp (`binary.i32` opcode 40 = UMin) on heap index.
+                        if name == "binary.i32"
+                            && args.first().and_then(|&a| self.int_k(a)) == Some((32, 40))
+                        {
+                            if !seen[user as usize] {
+                                seen[user as usize] = true;
+                                stack.push(user);
+                            }
+                            continue;
+                        }
+                        return true;
+                    }
+                    Op::Cmp(p, _, _) if *p == pred::EQ || *p == pred::NE => {
+                        // Waterfall lane match (`lane_idx == first_idx`) — safe sink.
+                        continue;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Shl | Bin::LShr | Bin::And | Bin::Or, _, _)
+                    | Op::Cast(Cast::Bitcast | Cast::ZExt | Cast::Trunc, _) => {
+                        if !seen[user as usize] {
+                            seen[user as usize] = true;
+                            stack.push(user);
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+        }
+        false
     }
 
     /// A constant table no remaining load reads leaves the module (the
@@ -1613,14 +1912,15 @@ mod tests {
         m.set_phi(q, vec![(p, meet), (y, other)]);
         m.call(join, writes, vec![q, q]);
         m.optimise(ALL);
-        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == deep));
-        assert_eq!(stores(&m, meet), [[x, x]]);
+        // `then -> deep -> meet` coalesces straight into `then -> join`.
+        assert!(matches!(m.blocks[then].term, Some(Term::Br(t)) if t == join));
+        assert_eq!(stores(&m, then), [[x, x]]);
         assert!(m.blocks[meet].phis.is_empty());
         assert_eq!(body(&m, never), 0, "emptied: nothing reaches it");
         let Op::Phi(incoming) = &m.insts[m.blocks[join].phis[0] as usize].op else {
             panic!()
         };
-        assert_eq!(incoming, &vec![(x, meet), (y, other)]);
+        assert_eq!(incoming, &vec![(x, then), (y, other)]);
         let _ = b;
         m.write();
     }

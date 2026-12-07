@@ -267,6 +267,7 @@ pub(super) fn record(
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
+    source_res: &[&ID3D12Resource],
     jobs: u64,
 ) {
     let after = transition(
@@ -274,13 +275,26 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let mut pre: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(source_res.len() + 1);
+    #[cfg(feature = "diagnostics")]
+    let skip_waits = crate::copystat::barrier_test() & 2 != 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let skip_waits = false;
+    if !skip_waits {
+        for &res in source_res {
+            if let Some(b) = crate::host::uav_barrier_of(res) {
+                pre.push(b);
+            }
+        }
+        if pre.is_empty() {
+            pre.push(uav_barrier());
+        }
+    }
+    pre.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&pre);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

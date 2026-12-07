@@ -1121,7 +1121,24 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        static ROOT_SIG_CACHE: std::sync::Mutex<Option<std::collections::HashMap<(usize, Vec<u8>), ID3D12RootSignature>>> =
+            std::sync::Mutex::new(None);
+        let key = (windows::core::Interface::as_raw(device) as usize, bytes.to_vec());
+        if let Some(existing) = ROOT_SIG_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key).cloned())
+        {
+            return Ok((existing, key.1));
+        }
+        let created: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        ROOT_SIG_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(std::collections::HashMap::new)
+            .insert(key.clone(), created.clone());
+        Ok((created, key.1))
     }
 }
 

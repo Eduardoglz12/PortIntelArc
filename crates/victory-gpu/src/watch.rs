@@ -1110,6 +1110,33 @@ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: us
     }
 }
 
+/// Lock-free fast-path counterpart of [`nothing_new_in`]: when every page of
+/// the copy is already known to have been taken at asking `>= since` (`since != 0`),
+/// checks `j` directly without locking `Shadow::copied`.
+pub(crate) fn nothing_new_since(j: &JournalRead, start: usize, end: usize, since: u64) -> bool {
+    if since == 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    let j = &*j.0;
+    if !known && !j.ahead_contains(first, last) {
+        return false;
+    }
+    if last.saturating_sub(first) <= 4 {
+        for page in first..last {
+            if let Some(&write) = j.written_fast.get(&page)
+                && write > since
+            {
+                return false;
+            }
+        }
+        true
+    } else {
+        j.written.range(first..last).all(|(_, &write)| write <= since)
+    }
+}
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.

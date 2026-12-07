@@ -441,30 +441,93 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
+/// Borrowed-pointer UAV barrier for a specific live `ID3D12Resource`.
+pub(crate) fn uav_barrier_of(resource: &ID3D12Resource) -> Option<D3D12_RESOURCE_BARRIER> {
+    if (unsafe { resource.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0 {
+        return None;
+    }
+    let borrowed = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(resource) };
+    Some(D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(borrowed)),
+            }),
+        },
+    })
+}
+
+const BUDGET_SWEEP_COOLDOWN_MS: u64 = 500;
+const BUDGET_DROP_BYTES: u64 = 64 << 20;
+const BUDGET_PRESSURE_HEADROOM: u64 = 768 << 20;
+
+fn budget_sweep_due(now: u64, last: u64, last_budget: u64, memory: Option<[u64; 4]>) -> bool {
+    if now < last.saturating_add(BUDGET_SWEEP_COOLDOWN_MS) {
+        return false;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return true;
+    };
+    let dropped = last_budget > 0 && budget.saturating_add(BUDGET_DROP_BYTES) <= last_budget;
+    let pressured = budget > 0 && used.saturating_add(BUDGET_PRESSURE_HEADROOM) >= budget;
+    dropped || pressured
+}
+
 fn sweep() {
-    // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_BUDGET_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static BUDGET_SUPPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
     let budget_moved = host().is_some_and(Host::budget_changed);
-    if budget_moved {
-        tracing::info!(frame = crate::frame::current(), "DXGI video memory budget change notification fired; running immediate VRAM sweep");
-        LAST.store(now, Ordering::Relaxed);
+    let mut memory = None;
+    let run_early = if budget_moved {
+        memory = host().and_then(|h| h.video_memory());
+        let last_budget = LAST_BUDGET.load(Ordering::Relaxed);
+        if budget_sweep_due(now, last, last_budget, memory) {
+            true
+        } else {
+            BUDGET_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    } else {
+        false
+    };
+    if run_early {
+        if LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        if let Some([budget, used, ..]) = memory {
+            LAST_BUDGET.store(budget, Ordering::Relaxed);
+            let last_log = LAST_BUDGET_LOG.load(Ordering::Relaxed);
+            if now >= last_log.saturating_add(5_000)
+                && LAST_BUDGET_LOG.compare_exchange(last_log, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+            {
+                let suppressed = BUDGET_SUPPRESSED.swap(0, Ordering::Relaxed);
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    budget_mb = budget >> 20,
+                    used_mb = used >> 20,
+                    suppressed,
+                    "DXGI video memory budget change notification fired; running immediate VRAM sweep"
+                );
+            }
+        }
     } else if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
+        || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
     {
         return;
+    }
+    let memory = memory.or_else(|| host().and_then(|h| h.video_memory()));
+    if let Some([budget, ..]) = memory {
+        LAST_BUDGET.store(budget, Ordering::Relaxed);
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
@@ -472,7 +535,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -1586,6 +1649,8 @@ pub(crate) struct HostList {
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
     /// Whether an execution is held back.
     holding: std::sync::atomic::AtomicBool,
+    /// Whether any UAV-writing shader may have run since the last global UAV barrier.
+    uav_dirty: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     upscale: std::sync::atomic::AtomicU64,
@@ -5260,6 +5325,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
+                uav_dirty: std::sync::atomic::AtomicBool::new(true),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -5621,10 +5687,10 @@ impl Host {
                             continue;
                         }
                         CARD_PASSES[1].fetch_add(total_pieces_u64, Ordering::Relaxed);
-                        let batch_pieces = (batch_enabled && runs.len() > 1)
+                        let batch_pieces = batch_enabled
                             .then(|| u32::try_from(total_pieces_u64).ok())
                             .flatten()
-                            .filter(|&t| t <= jobs_cap - work.jobs_taken);
+                            .filter(|&t| t > 0 && t <= jobs_cap - work.jobs_taken);
                         if let Some(total_pieces) = batch_pieces {
                             if bound_batch != Some(true) {
                                 list.SetComputeRootSignature(&work.batch_root);
@@ -5662,7 +5728,26 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    #[cfg(feature = "diagnostics")]
+                    let hash_t0 = timing().then(std::time::Instant::now);
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(t0) = hash_t0 {
+                        if let Ok(fence) = self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
+                            let ev = CreateEventW(None, false, false, None).ok();
+                            if self.queue.Signal(&fence, 1).is_ok() {
+                                if let Some(ev) = ev {
+                                    if fence.SetEventOnCompletion(1, ev).is_ok() {
+                                        WaitForSingleObject(ev, INFINITE);
+                                    }
+                                    let _ = windows::Win32::Foundation::CloseHandle(ev);
+                                }
+                                crate::copystat::command_took("card_hash pass", t0.elapsed().as_secs_f64() * 1e3);
+                            } else if let Some(ev) = ev {
+                                let _ = windows::Win32::Foundation::CloseHandle(ev);
+                            }
+                        }
+                    }
                     Ok(())
                 })()
             };
@@ -5743,16 +5828,27 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    let (mut uav_barriers, mut seen_bufs, mut too_many) = (Vec::new(), Vec::new(), false);
+                    for r in plan.ranges.iter().filter(|r| r.compared && r.span.pieces > 0) {
+                        let raw = r.shadow.buffer.as_raw() as usize;
+                        if seen_bufs.contains(&raw) { continue; }
+                        if seen_bufs.len() >= 64 { too_many = true; break; }
+                        seen_bufs.push(raw);
+                        if let Some(b) = uav_barrier_of(&r.shadow.buffer) { uav_barriers.push(b); }
+                    }
+                    if too_many || uav_barriers.is_empty() {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                    } else {
+                        list.ResourceBarrier(&uav_barriers);
+                    }
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
@@ -5795,10 +5891,9 @@ impl Host {
                         let mut bound_batch: Option<bool> = None;
                         let mut last_bound = (0u64, 0u64);
                         for (key, total_pieces_u64, indices) in groups {
-                            let batch_pieces = (indices.len() > 1)
-                                .then(|| u32::try_from(total_pieces_u64).ok())
-                                .flatten()
-                                .filter(|&t| t <= jobs_cap - work.jobs_taken);
+                            let batch_pieces = u32::try_from(total_pieces_u64)
+                                .ok()
+                                .filter(|&t| t > 0 && t <= jobs_cap - work.jobs_taken);
                             if let Some(total_pieces) = batch_pieces {
                                 if bound_batch != Some(true) {
                                     list.SetComputeRootSignature(&work.batch_root);
@@ -7274,8 +7369,18 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
+        #[cfg(feature = "diagnostics")]
+        let timing_check = if timing() && !publish {
+            card.as_ref().and_then(|c| c.check.clone())
+        } else {
+            None
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let timing_check: Option<ID3D12CommandList> = None;
+        if timing_check.is_none() {
+            if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+                lists.push(Some(check));
+            }
         }
         split.part(4);
         if publish {
@@ -7477,6 +7582,25 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(check) = timing_check {
+            *submitted += 1;
+            let cmp_t0 = std::time::Instant::now();
+            // SAFETY: closed compare list; the fence and event are ours.
+            unsafe {
+                self.queue.ExecuteCommandLists(&[Some(check)]);
+                self.card_sent();
+                if self
+                    .queue
+                    .Signal(&self.fence, *submitted)
+                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event))
+                    .is_ok()
+                {
+                    WaitForSingleObject(self.event, INFINITE);
+                }
+            }
+            crate::copystat::command_took("card_compare pass", cmp_t0.elapsed().as_secs_f64() * 1e3);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
@@ -8054,6 +8178,7 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -8145,6 +8270,7 @@ impl HostList {
             && let Some(held) = held.take()
         {
             self.holding.store(false, Ordering::Relaxed);
+        self.uav_dirty.store(true, Ordering::Relaxed);
             held.record(&self.list, run);
         }
     }
@@ -8159,6 +8285,14 @@ impl HostList {
     /// The list's run holds its execution back from here on.
     pub(crate) fn hold_indirect(&self) {
         self.holding.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mark_uav_dirty(&self) {
+        self.uav_dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_uav_dirty(&self) -> bool {
+        self.uav_dirty.swap(false, Ordering::Relaxed)
     }
 
     /// Whether any deferred steps or texture state transitions have been
@@ -13803,6 +13937,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn budget_sweep_respects_cooldown_and_hysteresis() {
+        use super::budget_sweep_due;
+        const MIB: u64 = 1 << 20;
+        let budget = 11_000 * MIB;
+        assert!(!budget_sweep_due(1_499, 1_000, budget, Some([budget - 256 * MIB, budget, 0, 0])));
+        assert!(!budget_sweep_due(1_500, 1_000, budget, Some([budget - 32 * MIB, 9_500 * MIB, 0, 0])));
+        assert!(budget_sweep_due(1_500, 1_000, budget, Some([budget - 64 * MIB, 9_000 * MIB, 0, 0])));
+        assert!(budget_sweep_due(1_500, 1_000, budget, Some([budget, budget - 512 * MIB, 0, 0])));
+        assert!(budget_sweep_due(1_500, 1_000, budget, None));
     }
 }
 

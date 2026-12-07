@@ -387,8 +387,8 @@ pub fn intel_float() -> u32 {
 
 /// What [`intel_float`] may hold.
 pub const INTEL_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
-/// [`intel_float`] when unset: bit-exact on Intel Arc B580 (Xe2-HPG).
-pub const INTEL_FLOAT_DEFAULT: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::ZERO_SIGN;
+/// [`intel_float`] when unset: bit-exact `MAX_MIN` on Intel Arc B580 (Xe2-HPG).
+pub const INTEL_FLOAT_DEFAULT: u32 = rdna::MAX_MIN;
 
 /// On a host whose `WaveLaneCountMin < 32` (Intel Arc, where IGC defaults to
 /// SIMD16 unless `WaveSize(32)` is declared): force `WaveSize(32)` on compute
@@ -397,6 +397,31 @@ pub const INTEL_FLOAT_DEFAULT: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::ZERO_S
 pub fn force_wave32() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_FORCE_WAVE32").is_none_or(|v| v != "0"))
+}
+
+/// On Intel Arc with [`force_wave32`]: allow compute shaders whose only wave
+/// intrinsic is `waveReadLaneFirst` (and no LDS/wave64 dependency) to stay
+/// unconstrained (`wave_size = None`, SIMD16 on Xe2) instead of forcing
+/// `WaveSize(32)`. On by default; `VICTORY_WAVE16_FREE=0` reverts to forcing
+/// `WaveSize(32)` on any `flags::WAVE_OPS`.
+pub fn wave16_free() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE16_FREE").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_FAST_LEGACY_MUL`: lower RDNA2 legacy float multiplies
+/// (`v_mul_legacy_f32`, `v_mad_legacy_f32`, `v_mac_legacy_f32`) to plain IEEE
+/// `fmul`/`fmad` without the `0 * Inf/NaN = 0` guard sequence.
+/// Default ON on Intel Arc (non-test builds, validated −4.3 ms GPU / 0 artifacts
+/// on B580; `VICTORY_FAST_LEGACY_MUL=0` disables it); off by default elsewhere.
+pub fn fast_legacy_mul() -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| match std::env::var("VICTORY_FAST_LEGACY_MUL").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    ov.unwrap_or(!cfg!(test) && lower::host_intel())
 }
 
 /// The bits of [`rdna_float`].

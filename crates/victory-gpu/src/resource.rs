@@ -1908,7 +1908,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            const SLACK_PRESSURE_HEADROOM: u64 = 1_200 << 20;
+            const SLACK_TRIGGER: u64 = 512 << 20;
+            const SLACK_CREDIT_CAP: u64 = 256 << 20;
+            let raw_room = crate::pool::texture_room();
+            let credited_room = if budget > 0
+                && used.saturating_add(SLACK_PRESSURE_HEADROOM) > budget
+                && raw_room > SLACK_TRIGGER
+            {
+                raw_room.min(SLACK_CREDIT_CAP)
+            } else {
+                raw_room
+            };
+            let credited = used.saturating_sub(credited_room) + crate::shadow::card_room_kept() + targets_room_kept()
                 < room_line(budget);
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
@@ -1954,11 +1966,14 @@ const REAL_MARGIN: u64 = 256 << 20;
 /// Effective local VRAM usage passed to [`crate::host::vram_keep_below`] by
 /// [`let_go_idle`]. Normally free space inside texture blocks is credited back
 /// so new textures reuse holes without evicting active ones; however, when
-/// actual DXGI local usage has genuinely exceeded `budget` (or is within
-/// `REAL_MARGIN` while free block space is small), stop crediting fragmented
-/// holes so idle textures actually evict and allow partially-empty blocks to
-/// drain. (Do not trigger on `shared_used` alone, since normal L0 shadow
-/// buffers sit at 4–5 GB and over-evicting traps gigabytes of holes in blocks.)
+/// actual DXGI local usage has genuinely exceeded `budget`, or is within
+/// `REAL_MARGIN` while free block space is small, stop crediting fragmented
+/// holes so idle textures actually evict. Likewise, when real local headroom
+/// drops below `1,200 MiB` while more than `512 MiB` is trapped as sparse
+/// holes inside partially-empty 16 MiB texture blocks, cap the credited slack
+/// at `256 MiB` so idle textures drain those blocks back to DXGI before WDDM
+/// paging starts. (Do not trigger on `shared_used` alone, since normal L0
+/// shadow buffers sit at 4–5 GB and over-evicting traps gigabytes of holes.)
 #[cfg(any(windows, test))]
 fn effective_evict_used(
     budget: u64,
@@ -1970,10 +1985,22 @@ fn effective_evict_used(
     room_real: bool,
 ) -> u64 {
     const SMALL_HOLES: u64 = 1 << 30;
+    const SLACK_PRESSURE_HEADROOM: u64 = 1_200 << 20;
+    const SLACK_TRIGGER: u64 = 512 << 20;
+    const SLACK_CREDIT_CAP: u64 = 256 << 20;
     let credited = used.saturating_sub(texture_room).saturating_add(kept);
     let over_budget = budget > 0 && used > budget;
     let tight = room_real && used.saturating_add(REAL_MARGIN) > budget && texture_room < SMALL_HOLES;
-    if over_budget || tight { credited.max(used) } else { credited }
+    if over_budget || tight {
+        credited.max(used)
+    } else if budget > 0
+        && used.saturating_add(SLACK_PRESSURE_HEADROOM) > budget
+        && texture_room > SLACK_TRIGGER
+    {
+        used.saturating_sub(texture_room.min(SLACK_CREDIT_CAP)).saturating_add(kept)
+    } else {
+        credited
+    }
 }
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
@@ -2135,14 +2162,19 @@ pub(crate) fn room_percent() -> u64 {
 
 /// The line [`room`] weighs the card's use against, in bytes of a budget
 /// of `budget`: `VICTORY_TEXTURE_ROOM_PERCENT`'s share of it if set, else
-/// [`line_for`] it.
+/// [`line_for_profile`] it.
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HIGH_RES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else {
-        line_for(budget)
+        let high_res = *HIGH_RES.get_or_init(|| {
+            std::env::var("VICTORY_NATIVE_1440P").is_ok_and(|v| v.trim() == "1")
+                || crate::console::current() == crate::console::Console::SeriesX
+        });
+        line_for_profile(budget, high_res)
     }
 }
 
@@ -2156,6 +2188,20 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 #[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
+}
+
+/// Like [`line_for`], with extra headroom (`1,200 MiB`, floor `88 %`) on
+/// `<= 12 GiB` cards running high-resolution/Series X profiles so render-target
+/// bursts and upscaler scratch allocations stay clear of WDDM paging.
+#[cfg(any(windows, test))]
+fn line_for_profile(budget: u64, high_res: bool) -> u64 {
+    const TWELVE_GIB: u64 = 12 << 30;
+    const HEADROOM_1440P: u64 = 1_200 << 20;
+    if high_res && budget > 0 && budget <= TWELVE_GIB {
+        budget.saturating_sub(HEADROOM_1440P).max(budget / 100 * 88)
+    } else {
+        line_for(budget)
+    }
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -5391,6 +5437,11 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+        // High-res / Series X on <= 12 GiB: 1,200 MiB headroom (floor 88 %).
+        assert_eq!(line_for_profile(10_861 * MIB, true), 9_661 * MIB);
+        assert_eq!(line_for_profile(8_000 * MIB, true), 8_000 * MIB / 100 * 88);
+        assert_eq!(line_for_profile(24_000 * MIB, true), line_for(24_000 * MIB));
+        assert_eq!(line_for_profile(10_861 * MIB, false), line_for(10_861 * MIB));
     }
 
     /// L0 copies come back once use is under the line, not a tenth of the
@@ -5414,15 +5465,17 @@ float4 lit() : SV_Target { return 1.0; }
         const MIB: u64 = 1 << 20;
         let budget = 11_078 * MIB;
         let texture_room = 1_029 * MIB;
-        // Normal headroom or large free holes under budget: credit pool holes so
-        // live textures are not over-evicted into trapped holes.
+        // Normal headroom (even with high shared_used): credit full pool holes
+        // so live textures are not over-evicted into trapped holes.
         assert_eq!(
-            effective_evict_used(budget, 8_000 * MIB, 11_439 * MIB, 2_000 * MIB, texture_room, 0, true),
+            effective_evict_used(budget, 8_000 * MIB, 11_439 * MIB, 5_211 * MIB, texture_room, 0, true),
             6_971 * MIB
         );
+        // Tight local headroom (< 1,200 MiB free) with large trapped slack (> 512 MiB):
+        // cap credited slack at 256 MiB so sparse 16 MiB blocks gently drain.
         assert_eq!(
-            effective_evict_used(budget, 10_407 * MIB, 11_439 * MIB, 5_211 * MIB, 2_793 * MIB, 0, true),
-            7_614 * MIB
+            effective_evict_used(10_861 * MIB, 10_302 * MIB, 11_439 * MIB, 5_211 * MIB, 1_549 * MIB, 0, true),
+            10_046 * MIB
         );
         // Genuinely over local budget: stop crediting holes so blocks drain.
         assert_eq!(
