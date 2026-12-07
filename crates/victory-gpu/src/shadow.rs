@@ -530,7 +530,7 @@ fn window_card_most() -> u64 {
 /// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 10 * 1024 => (mb * 18 / 100).min(2048),
+        Some(mb) if mb >= 10 * 1024 => (mb * 16 / 100).min(1792),
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -585,9 +585,9 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    const WINDOW_HEADROOM: u64 = 768 << 20;
+    const WINDOW_HEADROOM: u64 = 1_200 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget.saturating_sub(WINDOW_HEADROOM)
+        && used + size > budget.saturating_sub(WINDOW_HEADROOM).max(budget / 10 * 8)
     {
         return None;
     }
@@ -622,9 +622,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    const WINDOW_HEADROOM: u64 = 768 << 20;
+    const WINDOW_HEADROOM: u64 = 1_200 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget.saturating_sub(WINDOW_HEADROOM)
+        && used + size > budget.saturating_sub(WINDOW_HEADROOM).max(budget / 10 * 8)
     {
         return None;
     }
@@ -2818,9 +2818,9 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    const WINDOW_HEADROOM: u64 = 768 << 20;
+    const WINDOW_HEADROOM: u64 = 1_200 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget.saturating_sub(WINDOW_HEADROOM)
+        && used + size > budget.saturating_sub(WINDOW_HEADROOM).max(budget / 10 * 8)
     {
         return None;
     }
@@ -7251,8 +7251,8 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 2021);
-        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 2048);
+        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1792);
+        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1792);
     }
 
     /// An ask that may take any window takes the longest that holds all of

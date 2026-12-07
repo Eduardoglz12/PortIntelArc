@@ -24,21 +24,25 @@ pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
 /// The source buffers a pass can read.
-pub(crate) const SOURCES: usize = 4;
+pub(crate) const SOURCES: usize = 8;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), UAV(u0), UAV(u1)"
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1)"
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-// The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
+// The count, 12 bytes of nothing, then per job: source (bits 0-2), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; nothing.
-ByteAddressBuffer jobs : register(t4);
+ByteAddressBuffer jobs : register(t8);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
@@ -51,7 +55,11 @@ uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
     if (source == 2) return src2.Load(at);
-    return src3.Load(at);
+    if (source == 3) return src3.Load(at);
+    if (source == 4) return src4.Load(at);
+    if (source == 5) return src5.Load(at);
+    if (source == 6) return src6.Load(at);
+    return src7.Load(at);
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -74,7 +82,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+            record[w] = load(job.x & 7, job.y + w * 4);
         }
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {

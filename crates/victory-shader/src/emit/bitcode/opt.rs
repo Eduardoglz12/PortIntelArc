@@ -1256,6 +1256,8 @@ impl Module {
     pub(crate) fn has_wave_size_dependent_ops(&self) -> bool {
         let reached = self.reached();
         let mut rfl_insts: Vec<u32> = Vec::new();
+        let mut any_all_insts: Vec<u32> = Vec::new();
+        let mut has_barrier = false;
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
@@ -1266,19 +1268,28 @@ impl Module {
                 };
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                if name == "barrier" {
+                    has_barrier = true;
+                    continue;
+                }
                 if name.starts_with("quad") {
                     return true;
                 }
                 if name.starts_with("wave") {
                     if name.starts_with("waveReadLaneFirst") {
                         rfl_insts.push(i);
+                    } else if name.starts_with("waveAnyTrue") || name.starts_with("waveAllTrue") {
+                        any_all_insts.push(i);
                     } else {
                         return true;
                     }
                 }
             }
         }
-        if rfl_insts.is_empty() {
+        if !any_all_insts.is_empty() && has_barrier {
+            return true;
+        }
+        if rfl_insts.is_empty() && any_all_insts.is_empty() {
             return false;
         }
         // Helper: returns true if `v` is provably wave-uniform (depends only on
@@ -1341,7 +1352,7 @@ impl Module {
             }
             non_uniform_rfl.push(r);
         }
-        if non_uniform_rfl.is_empty() {
+        if non_uniform_rfl.is_empty() && any_all_insts.is_empty() {
             return false;
         }
         // Build reverse use-list over reached instructions.
@@ -1357,6 +1368,32 @@ impl Module {
                     }
                 });
             }
+        }
+        // `waveAnyTrue` / `waveAllTrue` without group barriers are wave-size-independent
+        // when they only drive branch/loop conditions (`Term::CondBr`, e.g. waterfall
+        // loops and uniform early-outs), never data values (`Select`, `Phi`, `Store`, etc.).
+        if !any_all_insts.is_empty() {
+            let mut seen_aa = vec![false; self.insts.len()];
+            let mut stack_aa = any_all_insts;
+            for &a in &stack_aa {
+                seen_aa[a as usize] = true;
+            }
+            while let Some(u) = stack_aa.pop() {
+                for &user in &uses[u as usize] {
+                    match &self.insts[user as usize].op {
+                        Op::Bin(Bin::Xor | Bin::And | Bin::Or, _, _) => {
+                            if !seen_aa[user as usize] {
+                                seen_aa[user as usize] = true;
+                                stack_aa.push(user);
+                            }
+                        }
+                        _ => return true,
+                    }
+                }
+            }
+        }
+        if non_uniform_rfl.is_empty() {
+            return false;
         }
         let immutable = self.immutable_handles();
         let mut seen = vec![false; self.insts.len()];
