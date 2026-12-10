@@ -585,9 +585,19 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(next_queue, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                let mixed_engine = crate::host::two_queues::real()
+                    && ((super::kind_of(*next_queue) == Some(crate::host::two_queues::COMPUTE))
+                        != (super::kind_of(queue) == Some(crate::host::two_queues::COMPUTE))
+                        || hosts()
+                            .next()
+                            .is_some_and(|a| runs.iter().any(|b| b.is_compute() != a.is_compute())));
+                if mixed_engine
+                    || count >= most
+                    || lists.1.len() + runs.len() > most_lists
+                    || !crate::host::joinable(hosts(), &runs)
+                {
                     return Err(next);
                 }
             }

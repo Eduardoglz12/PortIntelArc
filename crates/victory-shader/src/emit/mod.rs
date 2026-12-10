@@ -2725,7 +2725,8 @@ mod tests {
         })
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
-        let wide = shader_opt() & super::bitcode::opt::WIDE != 0;
+        let wide = shader_opt() & super::bitcode::opt::WIDE != 0
+            || std::env::var_os("VICTORY_SCALAR_VEC_LOAD").is_none_or(|v| v != "0");
         let mut dxil = l.dxil;
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
@@ -3501,5 +3502,104 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    #[test]
+    fn scalar_vec_load_fingerprint_and_dxil_valid() {
+        let fp = super::translation_fingerprint();
+        assert!(
+            fp.windows(b"VICTORY_SCALAR_VEC_LOAD=".len())
+                .any(|w| w == b"VICTORY_SCALAR_VEC_LOAD="),
+            "VICTORY_SCALAR_VEC_LOAD must be part of translation_fingerprint for cache invalidation"
+        );
+        // s_buffer_load_dword (1), x2 (2), x4 (4), x8 (8), x16 (16) from a raw SRV.
+        let words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (SRV)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (UAV)
+            0xF420_0404,
+            0xFA00_0000, // s_buffer_load_dword s16, s[8:11], 0x0
+            0xF424_0484,
+            0xFA00_0004, // s_buffer_load_dwordx2 s[18:19], s[8:11], 0x4
+            0xF428_0504,
+            0xFA00_000C, // s_buffer_load_dwordx4 s[20:23], s[8:11], 0xC
+            0xF42C_0604,
+            0xFA00_001C, // s_buffer_load_dwordx8 s[24:31], s[8:11], 0x1C
+            0xF430_0804,
+            0xFA00_003C, // s_buffer_load_dwordx16 s[32:47], s[8:11], 0x3C
+            // Combine one dword from each load into v1 and store to UAV so DCE keeps all loads.
+            0x8110_1210, // s_add_u32 s16, s16, s18
+            0x8110_1410, // s_add_u32 s16, s16, s20
+            0x8110_1810, // s_add_u32 s16, s16, s24
+            0x8110_2010, // s_add_u32 s16, s16, s32
+            0x7E00_0000 | (1 << 17) | (0x001 << 9) | 16, // v_mov_b32 v1, s16
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | (12 >> 2) << 16 | (1 << 8), // buffer_store_dword v1, s[12:15], 0
+            S_ENDPGM,
+        ];
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let l = super::lower::lower(&super::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        let mut dxil = l.dxil;
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut dxil).unwrap();
+        }
+        assert!(!dxil.is_empty());
     }
 }

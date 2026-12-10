@@ -116,6 +116,12 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Fast flag set when a retiring cold `L1` window's VRAM buffer is
+    /// earmarked for a hot `L0` window (`swap_target`) on drop.
+    has_swap_target: std::sync::atomic::AtomicBool,
+    /// Target `(hot_k, cold_k)` pair to receive this window's VRAM
+    /// `ID3D12Resource` safely inside `Drop` once all GPU flights finish.
+    swap_target: Mutex<Option<((u64, u64), (u64, u64))>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -148,6 +154,86 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Adaptive hot-piece + rolling-cold tracking for huge (`>= 32 MiB`)
+    /// whole-buffer `card_compare` declarations (`VICTORY_CARD_NARROW=0` off).
+    narrow: Mutex<CardNarrow>,
+}
+
+/// Minimum declared span size (32 MiB) for adaptive `card_compare` narrowing.
+const CARD_NARROW_MIN: u64 = 32 << 20;
+/// Full-scan warmup passes before rolling cold-piece striding begins.
+const CARD_NARROW_WARMUP: u64 = 4;
+/// Number of compare passes a changed/uploaded piece (and its +-1 neighbors)
+/// stays hot and is compared every submission.
+const CARD_NARROW_HOT_TTL: u16 = 64;
+/// Rolling stride over cold pieces (1/8 = 12.5% per compare; every cold piece
+/// is verified every 8 compares = ~4 frames).
+const CARD_NARROW_COLD_STRIDE: usize = 8;
+
+#[derive(Default)]
+struct CardNarrow {
+    passes: u64,
+    hot: Vec<u16>,
+}
+
+/// Whether adaptive narrowing of huge (`>= 32 MiB`) `card_compare` spans is
+/// enabled (`VICTORY_CARD_NARROW=0` disables it; on by default).
+pub(crate) fn card_narrow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_NARROW").is_none_or(|v| v != "0"))
+}
+
+/// Pure helper selecting `(first_piece, count)` runs to compare for a huge span:
+/// during warmup (`pass <= warmup`) returns the whole span; afterwards returns
+/// every hot piece (decrementing TTL) union a rolling `1/stride` slice of cold
+/// pieces, coalesced into contiguous runs.
+fn narrow_piece_runs(
+    hot: &mut [u16],
+    first: u32,
+    pieces: u32,
+    pass: u64,
+    warmup: u64,
+    stride: usize,
+) -> Vec<(u32, u32)> {
+    if pieces == 0 {
+        return Vec::new();
+    }
+    if pass <= warmup || stride <= 1 {
+        return vec![(first, pieces)];
+    }
+    let phase = (pass as usize) % stride;
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    let mut run_start: Option<u32> = None;
+    let mut run_len = 0u32;
+    for i in 0..pieces {
+        let p = (first + i) as usize;
+        let is_hot = if let Some(ttl) = hot.get_mut(p) {
+            if *ttl > 0 {
+                *ttl -= 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let selected = is_hot || (p % stride == phase);
+        if selected {
+            if run_start.is_none() {
+                run_start = Some(first + i);
+                run_len = 1;
+            } else {
+                run_len += 1;
+            }
+        } else if let Some(s) = run_start.take() {
+            runs.push((s, run_len));
+            run_len = 0;
+        }
+    }
+    if let Some(s) = run_start {
+        runs.push((s, run_len));
+    }
+    runs
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -541,8 +627,8 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = window_room_for(size);
+fn window_card_for(size: u64, hot_promote: bool) -> Option<ID3D12Resource> {
+    let there = window_room_for(size, hot_promote);
     if there.is_some() || !windows_own() || !cards() {
         return there;
     }
@@ -612,8 +698,26 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
+/// Default DXGI local VRAM headroom reserved for normal/cold `L1` windows.
+const WINDOW_HEADROOM: u64 = 1_200 << 20;
+/// Dedicated tighter DXGI local VRAM headroom reserved exclusively for
+/// frequency-promoted `PROMOTE_HOT` windows (`VICTORY_L0_SWAP=0` disables).
+const HOT_WINDOW_HEADROOM: u64 = 750 << 20;
+
+/// Maximum local VRAM usage allowed for a window allocation under DXGI `budget`.
+fn window_vram_limit(budget: u64, hot_promote: bool) -> u64 {
+    let reserve = if hot_promote { HOT_WINDOW_HEADROOM } else { WINDOW_HEADROOM };
+    budget.saturating_sub(reserve).max(budget / 10 * 8)
+}
+
+/// Whether allocating `size` bytes fits under the DXGI local VRAM limit for
+/// normal (`hot_promote == false`) or promoted hot (`hot_promote == true`) windows.
+fn window_vram_fits(budget: u64, used: u64, size: u64, hot_promote: bool) -> bool {
+    used.saturating_add(size) <= window_vram_limit(budget, hot_promote)
+}
+
 /// [`window_card_for`] in the card's own memory.
-fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+fn window_room_for(size: u64, hot_promote: bool) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -622,9 +726,8 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    const WINDOW_HEADROOM: u64 = 1_200 << 20;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget.saturating_sub(WINDOW_HEADROOM).max(budget / 10 * 8)
+        && !window_vram_fits(budget, used, size, hot_promote)
     {
         return None;
     }
@@ -3321,6 +3424,29 @@ impl Drop for Shadow {
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if self.has_swap_target.load(Ordering::Acquire)
+                    && let Some((hot_k, cold_k)) = self.swap_target.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    L0_SWAP_PENDING.fetch_sub(1, Ordering::Relaxed);
+                    SWAP_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&hot_k);
+                    if crate::host::references(&self.buffer) == 1 {
+                        let now_ms = crate::host::now_ms();
+                        SWAP_RESERVED
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(hot_k, (self.buffer.clone(), now_ms));
+                        SWAP_READY
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(hot_k);
+                    } else {
+                        SWAP_DEMOTED
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&cold_k);
+                        L0_SWAP_ABORTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -3638,11 +3764,216 @@ static HOT_L0_DEMAND: AtomicU64 = AtomicU64::new(0);
 /// Total hot L0 windows retired for promotion to L1 since start.
 static L0_PROMOTED: AtomicU64 = AtomicU64::new(0);
 
+/// Total hot L0 <-> cold L1 pairs swapped in place at 0 extra VRAM since start.
+static L0_SWAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Number of retired cold `L1` windows currently waiting to drop and hand off
+/// their VRAM buffer to a hot `L0` window (capped at 8).
+static L0_SWAP_PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Total deferred `L0 <-> L1` handoffs aborted in `Drop` because
+/// `references(&self.buffer) != 1` (e.g. a descriptor cloned the buffer just
+/// before removal from `LOOSE`).
+static L0_SWAP_ABORTED: AtomicU64 = AtomicU64::new(0);
+
+/// Number of `cold_l1` windows skipped in the last Phase-A sweep because
+/// `references(&s.buffer) > 1` (e.g. pinned in `HostHeap::kept`).
+static L0_SWAP_PINNED_COLD: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum simultaneous deferred `L0 <-> L1` handoffs in flight.
+const L0_SWAP_MAX_PENDING: usize = 8;
+
 /// Whether frequency-based promotion of hot L0 windows to L1 GDDR6 is enabled
 /// (`VICTORY_L0_PROMOTE=0` disables it).
 fn l0_promote_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_L0_PROMOTE").is_none_or(|v| v != "0"))
+}
+
+/// Whether frequency-based `L0 <-> L1` window swapping at 0 extra VRAM is
+/// enabled (`VICTORY_L0_SWAP=0` disables it; on by default).
+fn l0_swap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_L0_SWAP").is_none_or(|v| v != "0"))
+}
+
+/// VRAM `ID3D12Resource` buffers handed off from evicted cold `L1` windows to
+/// specific hot `L0` window keys `(start, len)` so their next lookup in
+/// [`loose`] lands directly in `L1` at 0 extra VRAM and without tripping
+/// `WINDOW_HEADROOM`.
+#[cfg(windows)]
+static SWAP_RESERVED: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), (ID3D12Resource, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Keys `(start, len)` of recently demoted cold `L1` windows (timestamp in ms)
+/// so their next lookup in [`loose`] goes to `L0` instead of competing for `L1`.
+#[cfg(windows)]
+static SWAP_DEMOTED: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Hot `L0` window keys whose recycled VRAM buffer is already parked in
+/// [`SWAP_RESERVED`] and ready for immediate Phase-C promotion in [`let_go_idle`].
+#[cfg(windows)]
+static SWAP_READY: std::sync::LazyLock<Mutex<Vec<(u64, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Hot `L0` window keys that already have a retired cold `L1` window in flight
+/// earmarked for them (prevents duplicate assignments during Phase A).
+#[cfg(windows)]
+static SWAP_IN_FLIGHT: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Hot `L0` window keys promoted for direct `L1` allocation under the dedicated
+/// [`HOT_WINDOW_HEADROOM`] band (`(start, len) -> now_ms`, 15 s TTL).
+#[cfg(windows)]
+static PROMOTE_HOT: std::sync::LazyLock<Mutex<std::collections::HashMap<(u64, u64), u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Drops expired (> 15 s) entries from `SWAP_RESERVED`, `SWAP_DEMOTED`, and `PROMOTE_HOT`.
+#[cfg(windows)]
+fn expire_swap_tables(now_ms: u64) {
+    SWAP_RESERVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, (_, at)| now_ms.saturating_sub(*at) < 15_000);
+    SWAP_DEMOTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, at| now_ms.saturating_sub(*at) < 15_000);
+    PROMOTE_HOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, at| now_ms.saturating_sub(*at) < 15_000);
+}
+
+/// Promotes up to `limit` hot `L0` windows (`last_hits >= 500`, without requiring
+/// `strong_count == 1` or `references == 1`) from `map` into `PROMOTE_HOT`,
+/// retiring the old `L0` `Shadow`s safely and invalidating `BUFFERS_CHANGED`.
+#[cfg(windows)]
+fn promote_hot_l0_windows(
+    map: &mut BTreeMap<(u64, u64), Arc<Shadow>>,
+    idle: &[(u64, u64)],
+    mut headroom: u64,
+    now_ms: u64,
+    limit: usize,
+    promoted_keys: &mut std::collections::HashSet<(u64, u64)>,
+    swapped_gone: &mut Vec<Arc<Shadow>>,
+) -> bool {
+    if headroom < (4 << 20) || limit == 0 {
+        return false;
+    }
+    let reserved_keys: std::collections::HashSet<(u64, u64)> = SWAP_RESERVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .copied()
+        .collect();
+    let ready_keys: std::collections::HashSet<(u64, u64)> = SWAP_READY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    let in_flight_keys: std::collections::HashSet<(u64, u64)> = SWAP_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .collect();
+    let hot_marked: std::collections::HashSet<(u64, u64)> = PROMOTE_HOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .copied()
+        .collect();
+    let mut promote: Vec<(u64, (u64, u64), u64)> = map
+        .iter()
+        .filter(|(k, s)| {
+            !idle.contains(k)
+                && !reserved_keys.contains(k)
+                && !ready_keys.contains(k)
+                && !in_flight_keys.contains(k)
+                && !hot_marked.contains(k)
+                && s.card.is_none()
+                && !s.mapped
+                && s.place.is_none()
+                && s.last_hits.load(Ordering::Relaxed) >= 500
+                && !s.writes_pending()
+        })
+        .map(|(&k, s)| (s.last_hits.load(Ordering::Relaxed), k, s.len))
+        .collect();
+    promote.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut any = false;
+    let mut picked = 0usize;
+    let mut hot_table = PROMOTE_HOT.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, k, len) in promote {
+        if picked >= limit {
+            break;
+        }
+        if len > headroom {
+            continue;
+        }
+        let Some(hot_s) = map.remove(&k) else {
+            continue;
+        };
+        headroom -= len;
+        picked += 1;
+        hot_table.insert(k, now_ms);
+        promoted_keys.insert(k);
+        swapped_gone.push(hot_s);
+        L0_PROMOTED.fetch_add(1, Ordering::Relaxed);
+        any = true;
+    }
+    any
+}
+
+/// Filters `LOOSE` for unpinned `cold_l1` candidates (`references(&s.buffer) == 1`),
+/// returning `(candidates_sorted_by_hits_asc, pinned_cold_count)`.
+#[cfg(windows)]
+fn collect_unpinned_cold_l1(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    idle: &[(u64, u64)],
+) -> (Vec<(u64, (u64, u64), u64)>, u64) {
+    let mut cold_l1 = Vec::new();
+    let mut pinned = 0u64;
+    for (&k, s) in map {
+        if idle.contains(&k) || s.card.is_none() || s.writes_pending() {
+            continue;
+        }
+        if crate::host::references(&s.buffer) != 1 {
+            pinned += 1;
+            continue;
+        }
+        cold_l1.push((s.last_hits.load(Ordering::Relaxed), k, s.len));
+    }
+    cold_l1.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    (cold_l1, pinned)
+}
+
+/// Pure pairing logic for `L0 <-> L1` swap: pairs hottest `L0` windows against
+/// coldest same-sized `L1` windows with 4x hysteresis (`hot >= max(cold*4, 500)`).
+fn select_l0_l1_swaps(
+    hot_l0: &[(u64, (u64, u64), u64)],
+    cold_l1: &[(u64, (u64, u64), u64)],
+    limit: usize,
+) -> Vec<((u64, u64), (u64, u64))> {
+    let mut pairs = Vec::with_capacity(limit.min(hot_l0.len()).min(cold_l1.len()));
+    let mut used_cold = vec![false; cold_l1.len()];
+    for &(hot_hits, hot_key, hot_len) in hot_l0 {
+        if pairs.len() >= limit {
+            break;
+        }
+        if hot_hits < 500 {
+            continue;
+        }
+        if let Some((ci, &(_, cold_key, _))) = cold_l1.iter().enumerate().find(|&(i, &(cold_hits, _, cold_len))| {
+            !used_cold[i] && cold_len == hot_len && hot_hits >= cold_hits.saturating_mul(4).max(500)
+        }) {
+            used_cold[ci] = true;
+            pairs.push((hot_key, cold_key));
+        }
+    }
+    pairs
 }
 
 fn log_l0_l1_telemetry() {
@@ -3769,7 +4100,7 @@ fn log_l0_l1_telemetry() {
             .map(|&(h, start, len)| format!("{start:#x}({}MB:{:.0}/s)", len >> 20, h as f64 / dt_s))
             .collect();
         tracing::info!(
-            "shadow L0/L1 window hits: L1={:.0}/s ({:.1}%), L0={:.0}/s ({:.1}%) across {} hot L0 windows ({} MB); 80% of L0 hits in {} windows ({} MB); promoted={}; top L0: [{}]",
+            "shadow L0/L1 window hits: L1={:.0}/s ({:.1}%), L0={:.0}/s ({:.1}%) across {} hot L0 windows ({} MB); 80% of L0 hits in {} windows ({} MB); promoted={} swapped={} pending={} aborted={} pinned_cold={}; top L0: [{}]",
             w_l1_hits as f64 / dt_s,
             100.0 * w_l1_hits as f64 / total_hits as f64,
             w_l0_hits as f64 / dt_s,
@@ -3779,6 +4110,10 @@ fn log_l0_l1_telemetry() {
             k80,
             mb80 >> 20,
             L0_PROMOTED.load(Ordering::Relaxed),
+            L0_SWAPPED.load(Ordering::Relaxed),
+            L0_SWAP_PENDING.load(Ordering::Relaxed),
+            L0_SWAP_ABORTED.load(Ordering::Relaxed),
+            L0_SWAP_PINNED_COLD.load(Ordering::Relaxed),
             top.join(", "),
         );
     }
@@ -3820,6 +4155,10 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let now_ms = crate::host::now_ms();
+        if l0_swap_on() {
+            expire_swap_tables(now_ms);
+        }
         if map.is_empty() {
             return;
         }
@@ -3832,7 +4171,7 @@ pub(crate) fn let_go_idle() {
         } else {
             0
         };
-        let mut idle: Vec<(u64, u64)> = map
+        let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 let limit_ms = if card_window_tight && s.card.is_some() {
@@ -3850,10 +4189,56 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        // Frequency-based L0 -> L1 promotion: when hot L0 windows exist and L1 has
-        // headroom (including what cold L1 evictions above are about to free),
-        // retire up to 8 unreferenced hot L0 windows so their very next lookup in
-        // `loose()` allocates them directly in L1 GDDR6 at 0 extra VRAM cost.
+        // Frequency-based L0 -> L1 promotion (free headroom) + 3-phase deferred
+        // L0 <-> L1 swap (0 extra VRAM when L1 is at cap or DXGI `WINDOW_HEADROOM`).
+        let mut swapped_gone: Vec<Arc<Shadow>> = Vec::new();
+        let mut loose_invalidated = false;
+        // Phase C (every sweep, no 5 s wait): promote any hot L0 window whose
+        // recycled VRAM buffer is already safely parked in `SWAP_RESERVED`.
+        if l0_swap_on() {
+            let ready: Vec<(u64, u64)> =
+                std::mem::take(&mut *SWAP_READY.lock().unwrap_or_else(|e| e.into_inner()));
+            if !ready.is_empty() {
+                let mut deferred_ready: Vec<(u64, u64)> = Vec::new();
+                for hot_k in ready {
+                    let action = map.get(&hot_k).map(|s| {
+                        if s.card.is_some() || s.mapped || s.place.is_some() {
+                            0u8 // already in L1/mapped/placed
+                        } else if s.writes_pending() {
+                            1u8 // retry next sweep while GPU write settles
+                        } else {
+                            2u8 // ready to retire from L0 and re-resolve into L1
+                        }
+                    });
+                    match action {
+                        Some(2) => {
+                            if let Some(hot_s) = map.remove(&hot_k) {
+                                swapped_gone.push(hot_s);
+                                loose_invalidated = true;
+                                L0_PROMOTED.fetch_add(1, Ordering::Relaxed);
+                                L0_SWAPPED.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Some(1) => {
+                            if SWAP_RESERVED
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains_key(&hot_k)
+                            {
+                                deferred_ready.push(hot_k);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !deferred_ready.is_empty() {
+                    SWAP_READY
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(deferred_ready);
+                }
+            }
+        }
         if hot_demand > 0 {
             let freeing_l1: u64 = idle
                 .iter()
@@ -3861,30 +4246,119 @@ pub(crate) fn let_go_idle() {
                 .filter(|s| s.card.is_some())
                 .map(|s| s.len)
                 .sum();
-            let mut headroom = window_most.saturating_sub(card_bytes.saturating_sub(freeing_l1));
-            if headroom >= (4 << 20) {
-                let mut promote: Vec<(u64, (u64, u64), u64)> = map
-                    .iter()
-                    .filter(|(_, s)| {
-                        s.card.is_none()
-                            && s.last_hits.load(Ordering::Relaxed) >= 500
-                            && Arc::strong_count(s) == 1
-                            && crate::host::references(&s.buffer) == 1
-                            && !s.writes_pending()
-                    })
-                    .map(|(&k, s)| (s.last_hits.load(Ordering::Relaxed), k, s.len))
-                    .collect();
-                promote.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                for (_, k, len) in promote.into_iter().take(8) {
-                    if len <= headroom {
-                        headroom -= len;
-                        idle.push(k);
-                        L0_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            let cap_room = window_most.saturating_sub(card_bytes.saturating_sub(freeing_l1));
+            let dxgi_room = host()
+                .and_then(|h| h.video_memory())
+                .map_or(u64::MAX, |[budget, used, ..]| {
+                    window_vram_limit(budget, true).saturating_sub(used)
+                });
+            let headroom = cap_room.min(dxgi_room);
+            let mut promoted_keys: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+            if l0_swap_on() && headroom >= (4 << 20) {
+                static LAST_PROMOTE_MS: AtomicU64 = AtomicU64::new(0);
+                let last_prom = LAST_PROMOTE_MS.load(Ordering::Relaxed);
+                if now_ms >= last_prom.saturating_add(2_000)
+                    && LAST_PROMOTE_MS
+                        .compare_exchange(last_prom, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    if promote_hot_l0_windows(
+                        &mut map,
+                        &idle,
+                        headroom,
+                        now_ms,
+                        8,
+                        &mut promoted_keys,
+                        &mut swapped_gone,
+                    ) {
+                        loose_invalidated = true;
+                    }
+                }
+            }
+            // Phase A (every 5 s): retire up to `quota` cold L1 windows without
+            // requiring `strong_count == 1`; their `Drop` (Phase B) captures the
+            // VRAM buffer once all in-flight GPU work finishes.
+            if l0_swap_on() {
+                static LAST_SWAP_MS: AtomicU64 = AtomicU64::new(0);
+                let pending = L0_SWAP_PENDING.load(Ordering::Relaxed) as usize;
+                let quota = L0_SWAP_MAX_PENDING.saturating_sub(pending);
+                let last_swap = LAST_SWAP_MS.load(Ordering::Relaxed);
+                if quota > 0
+                    && now_ms >= last_swap.saturating_add(5_000)
+                    && LAST_SWAP_MS
+                        .compare_exchange(last_swap, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let reserved_keys: std::collections::HashSet<(u64, u64)> = SWAP_RESERVED
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .keys()
+                        .copied()
+                        .collect();
+                    let ready_keys: std::collections::HashSet<(u64, u64)> = SWAP_READY
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .copied()
+                        .collect();
+                    let in_flight_keys: std::collections::HashSet<(u64, u64)> = SWAP_IN_FLIGHT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .copied()
+                        .collect();
+                    let hot_marked: std::collections::HashSet<(u64, u64)> = PROMOTE_HOT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .keys()
+                        .copied()
+                        .collect();
+                    let mut hot_l0: Vec<(u64, (u64, u64), u64)> = map
+                        .iter()
+                        .filter(|(k, s)| {
+                            !idle.contains(k)
+                                && !promoted_keys.contains(k)
+                                && !reserved_keys.contains(k)
+                                && !ready_keys.contains(k)
+                                && !in_flight_keys.contains(k)
+                                && !hot_marked.contains(k)
+                                && s.card.is_none()
+                                && !s.mapped
+                                && s.place.is_none()
+                                && s.last_hits.load(Ordering::Relaxed) >= 500
+                                && !s.writes_pending()
+                        })
+                        .map(|(&k, s)| (s.last_hits.load(Ordering::Relaxed), k, s.len))
+                        .collect();
+                    hot_l0.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    let (cold_l1, pinned_cold) = collect_unpinned_cold_l1(&map, &idle);
+                    L0_SWAP_PINNED_COLD.store(pinned_cold, Ordering::Relaxed);
+                    let pairs = select_l0_l1_swaps(&hot_l0, &cold_l1, quota);
+                    if !pairs.is_empty() {
+                        let mut dem = SWAP_DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut inflight = SWAP_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+                        for (hot_k, cold_k) in pairs {
+                            let Some(cold_s) = map.remove(&cold_k) else {
+                                continue;
+                            };
+                            dem.insert(cold_k, now_ms);
+                            inflight.insert(hot_k);
+                            *cold_s.swap_target.lock().unwrap_or_else(|e| e.into_inner()) = Some((hot_k, cold_k));
+                            cold_s.has_swap_target.store(true, Ordering::Release);
+                            L0_SWAP_PENDING.fetch_add(1, Ordering::Relaxed);
+                            swapped_gone.push(cold_s);
+                            loose_invalidated = true;
+                        }
                     }
                 }
             }
         }
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        if loose_invalidated {
+            BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut removed: Vec<Arc<Shadow>> = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        removed.extend(swapped_gone);
+        removed
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -4067,6 +4541,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            has_swap_target: std::sync::atomic::AtomicBool::new(false),
+            swap_target: Mutex::new(None),
         }
     }
 
@@ -5503,6 +5979,82 @@ impl Shadow {
         (from < to).then(|| card_span_of(self.start as usize, from, to))
     }
 
+    /// Marks 64 KiB pieces `[first .. first + count)` (plus +-1 neighbors) as
+    /// hot for adaptive `card_compare` narrowing on huge (`>= 32 MiB`) buffers.
+    pub(crate) fn card_note_hot(&self, first: u32, count: u32) {
+        if self.len < CARD_NARROW_MIN || count == 0 {
+            return;
+        }
+        let Some(card) = &self.card else { return };
+        let total = self.card_run(0, self.len as usize).pieces as usize;
+        let mut narrow = card.narrow.lock().unwrap_or_else(|e| e.into_inner());
+        if narrow.hot.len() < total {
+            narrow.hot.resize(total, 0);
+        }
+        let lo = (first as usize).saturating_sub(1);
+        let hi = (first as usize).saturating_add(count as usize).saturating_add(1).min(total);
+        for ttl in &mut narrow.hot[lo..hi] {
+            *ttl = CARD_NARROW_HOT_TTL;
+        }
+    }
+
+    /// Marks the 64 KiB pieces overlapping byte offsets `[from, to)` as hot.
+    pub(crate) fn card_note_hot_bytes(&self, from: usize, to: usize) {
+        if self.len < CARD_NARROW_MIN || from >= to {
+            return;
+        }
+        let run = self.card_run(from, to);
+        self.card_note_hot(run.first, run.pieces);
+    }
+
+    /// Narrows a `CardSpan` for `card_compare`: narrow spans (`< 32 MiB`) or
+    /// when `VICTORY_CARD_NARROW=0` return `vec![span]` untouched; huge spans
+    /// (`>= 32 MiB`, e.g. the 174 MB 32-bit heap) return all hot pieces plus a
+    /// rolling 1/8 cold-piece sweep after 4 full-scan warmup passes.
+    pub(crate) fn card_narrow_spans(&self, span: CardSpan) -> Vec<CardSpan> {
+        if !card_narrow_on() || u64::from(span.to.saturating_sub(span.from)) < CARD_NARROW_MIN {
+            return vec![span];
+        }
+        let Some(card) = &self.card else {
+            return vec![span];
+        };
+        let total = self.card_run(0, self.len as usize).pieces as usize;
+        let runs = {
+            let mut narrow = card.narrow.lock().unwrap_or_else(|e| e.into_inner());
+            if narrow.hot.len() < total {
+                narrow.hot.resize(total, 0);
+            }
+            narrow.passes += 1;
+            let pass = narrow.passes;
+            narrow_piece_runs(
+                &mut narrow.hot,
+                span.first,
+                span.pieces,
+                pass,
+                CARD_NARROW_WARMUP,
+                CARD_NARROW_COLD_STRIDE,
+            )
+        };
+        if runs.len() == 1 && runs[0] == (span.first, span.pieces) {
+            return vec![span];
+        }
+        let start = self.start as usize;
+        let len = self.len as usize;
+        runs.into_iter()
+            .filter_map(|(first, pieces)| {
+                let (lo, _) = card_piece_of(start, len, &span, first - span.first);
+                let (_, hi) = card_piece_of(start, len, &span, (first - span.first) + pieces - 1);
+                (lo < hi).then_some(CardSpan {
+                    first,
+                    pieces,
+                    from: lo as u32,
+                    to: hi as u32,
+                    skew: span.skew,
+                })
+            })
+            .collect()
+    }
+
     /// The pieces that hold offsets `[from, to)` of the copy (cut to it),
     /// as the card's hashing takes them.
     pub(crate) fn card_run(&self, from: usize, to: usize) -> CardSpan {
@@ -5713,6 +6265,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                narrow: Mutex::default(),
             });
         }
         let shadow = Arc::new(shadow);
@@ -5877,6 +6430,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            narrow: Mutex::default(),
         });
         Some(shadow)
     }
@@ -6325,6 +6879,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
+                    narrow: Mutex::default(),
                 };
                 (on_card, Some(card))
             }
@@ -6555,6 +7110,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        narrow: Mutex::default(),
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -6563,6 +7119,104 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// Diagnostics: classify a compared range `(src, len)` by write-combined flag,
+/// parent buffer size, and host heap placement (`card`, `mapped`, `placed`, `sysmem`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn diag_range_info(src: u64, len: u64) -> (bool, u64, &'static str) {
+    let wc = is_write_combined(src, len);
+    let place_of = |s: &Shadow| -> &'static str {
+        if s.mapped {
+            "mapped_bar"
+        } else if s.card.is_some() {
+            "card_vram"
+        } else if s.place.is_some() {
+            "placed_sysmem"
+        } else {
+            "shared_sysmem"
+        }
+    };
+    if let Ok(map) = BUFFERS.read() {
+        for (&(start, _), entry) in map.range(..=(src, usize::MAX)).rev().take(8) {
+            if src >= start
+                && src < entry.end
+                && let Some(s) = &entry.shadow
+            {
+                return (wc, s.len, place_of(s));
+            }
+        }
+    }
+    if let Ok(map) = LOOSE.read() {
+        for (&(start, l), s) in map.range(..=(src, u64::MAX)).rev().take(8) {
+            if src >= start && src < start.saturating_add(l) {
+                return (wc, s.len, place_of(s));
+            }
+        }
+    }
+    (wc, len, "unknown")
+}
+
+/// Diagnostics: one-line summary of live `Shadow` buffer residency (VRAM vs SysMem)
+/// and how many write-combined buffers `< 1024 KB` sit outside `WC_BAR`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn diag_residency_summary() -> String {
+    let mut card = (0usize, 0u64, 0u64);
+    let mut mapped = (0usize, 0u64, 0u64);
+    let mut placed = (0usize, 0u64, 0u64);
+    let mut sysmem = (0usize, 0u64, 0u64);
+    let mut wc_small = (0usize, 0u64);
+    let mut loose_card = (0usize, 0u64);
+    let mut loose_sys = (0usize, 0u64);
+    if let Ok(map) = BUFFERS.read() {
+        for entry in map.values() {
+            let Some(s) = &entry.shadow else { continue };
+            let hits = s.gpu_hits.load(Ordering::Relaxed);
+            if s.mapped {
+                mapped.0 += 1;
+                mapped.1 += s.len;
+                mapped.2 += hits;
+            } else if s.card.is_some() {
+                card.0 += 1;
+                card.1 += s.len;
+                card.2 += hits;
+            } else if s.place.is_some() {
+                placed.0 += 1;
+                placed.1 += s.len;
+                placed.2 += hits;
+            } else {
+                sysmem.0 += 1;
+                sysmem.1 += s.len;
+                sysmem.2 += hits;
+            }
+            if !s.mapped && s.len < (1024 << 10) && s.wc.load(Ordering::Relaxed) == 2 {
+                wc_small.0 += 1;
+                wc_small.1 += s.len;
+            }
+        }
+    }
+    if let Ok(map) = LOOSE.read() {
+        for s in map.values() {
+            if s.card.is_some() || s.mapped {
+                loose_card.0 += 1;
+                loose_card.1 += s.len;
+            } else {
+                loose_sys.0 += 1;
+                loose_sys.1 += s.len;
+            }
+        }
+    }
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    format!(
+        "shadow residency (diag): card_vram={} ({:.1} MB, {} gpu_writes), mapped_bar={} ({:.1} MB, {} w), placed_sysmem={} ({:.1} MB, {} w), shared_sysmem={} ({:.1} MB, {} w), wc<1MB_not_bar={} ({:.1} MB), loose_vram={} ({:.1} MB), loose_sysmem={} ({:.1} MB)",
+        card.0, mb(card.1), card.2,
+        mapped.0, mb(mapped.1), mapped.2,
+        placed.0, mb(placed.1), placed.2,
+        sysmem.0, mb(sysmem.1), sysmem.2,
+        wc_small.0, mb(wc_small.1),
+        loose_card.0, mb(loose_card.1),
+        loose_sys.0, mb(loose_sys.1),
+    )
+}
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
@@ -6633,9 +7287,44 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    // With room for windows on the card (`window_card_most`), or a reserved
+    // VRAM buffer handed off by an `L0 <-> L1` swap: shaders get a buffer
+    // there, and the one just made is the CPU's side.
+    let swapped_buf = if l0_swap_on() {
+        SWAP_RESERVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(start, len))
+            .map(|(buf, _)| {
+                WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+                buf
+            })
+    } else {
+        None
+    };
+    let hot_promote = swapped_buf.is_none()
+        && l0_swap_on()
+        && PROMOTE_HOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(start, len))
+            .is_some_and(|at| crate::host::now_ms().saturating_sub(at) < 15_000);
+    let demoted = swapped_buf.is_none()
+        && !hot_promote
+        && l0_swap_on()
+        && SWAP_DEMOTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(start, len))
+            .is_some_and(|&at| crate::host::now_ms().saturating_sub(at) < 15_000);
+    let card_buf = swapped_buf.or_else(|| {
+        if demoted {
+            None
+        } else {
+            window_card_for(len, hot_promote)
+        }
+    });
+    let (buffer, card) = match card_buf {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -6647,6 +7336,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                narrow: Mutex::default(),
             };
             (on_card, Some(card))
         }
@@ -7559,6 +8249,313 @@ mod exact_tests {
         }
         assert_eq!(store.snapshot().0, 8);
         assert_eq!(store.stats[1].load(Ordering::Relaxed) + store.stats[2].load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn l0_l1_swap_enforces_hysteresis_size_and_limit() {
+        const W: u64 = 4 << 20;
+        let hot = vec![
+            (5000, (0x1000, W), W),
+            (1200, (0x2000, W), W),
+            (600, (0x3000, W), W),
+            (400, (0x4000, W), W),
+            (9000, (0x5000, 2 * W), 2 * W),
+        ];
+        let cold = vec![
+            (100, (0xa000, W), W),
+            (300, (0xb000, W), W),
+            (200, (0xc000, W), W),
+        ];
+        let pairs = super::select_l0_l1_swaps(&hot, &cold, 8);
+        assert_eq!(pairs, vec![((0x1000, W), (0xa000, W)), ((0x2000, W), (0xb000, W))]);
+        assert_eq!(super::select_l0_l1_swaps(&hot, &cold, 1).len(), 1);
+    }
+
+    #[test]
+    fn card_narrow_covers_warmup_hot_and_all_cold_pieces() {
+        let mut hot = vec![0u16; 64];
+        assert_eq!(super::narrow_piece_runs(&mut hot, 0, 64, 1, 4, 8), vec![(0, 64)]);
+        assert_eq!(super::narrow_piece_runs(&mut hot, 0, 64, 4, 4, 8), vec![(0, 64)]);
+        hot[10] = 3;
+        hot[11] = 3;
+        let r = super::narrow_piece_runs(&mut hot, 0, 64, 5, 4, 8);
+        let covered = |runs: &[(u32, u32)], p: u32| runs.iter().any(|&(f, n)| p >= f && p < f + n);
+        assert!(covered(&r, 10) && covered(&r, 11));
+        assert!(r.iter().map(|&(_, n)| n).sum::<u32>() < 20);
+        let mut seen = [false; 64];
+        for pass in 5..13 {
+            for (f, n) in super::narrow_piece_runs(&mut hot, 0, 64, pass, 4, 8) {
+                for p in f..(f + n) {
+                    seen[p as usize] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn l0_l1_deferred_handoff_three_phase_and_vram_accounting() {
+        use std::sync::Mutex;
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        const W: u64 = 64 << 10;
+        let cold_k = (0x7f00_0000_0000u64, W);
+        let hot_k = (0x7f00_0010_0000u64, W);
+        let cold_k2 = (0x7f00_0020_0000u64, W);
+        let hot_k2 = (0x7f00_0030_0000u64, W);
+
+        let make_l1 = |key: (u64, u64)| -> Option<Arc<super::Shadow>> {
+            let (staging, data) = host.shared_buffer(key.1)?;
+            let on_card: ID3D12Resource = host.uav_buffer(key.1)?;
+            // SAFETY: live D3D12 buffer.
+            let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+            let mut s = super::Shadow::new(on_card, data, gpu, key.0, key.1);
+            s.window = true;
+            s.card = Some(super::Card {
+                staging,
+                before: std::sync::OnceLock::new(),
+                before_lock: Mutex::new(()),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size: key.1,
+                narrow: Mutex::default(),
+            });
+            super::WINDOW_CARD_BYTES.fetch_add(key.1, Ordering::Relaxed);
+            Some(Arc::new(s))
+        };
+        let make_l0 = |key: (u64, u64)| -> Option<Arc<super::Shadow>> {
+            let (buf, data) = host.shared_buffer(key.1)?;
+            // SAFETY: live D3D12 buffer.
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            let mut s = super::Shadow::new(buf, data, gpu, key.0, key.1);
+            s.window = true;
+            Some(Arc::new(s))
+        };
+
+        let base_vram = super::WINDOW_CARD_BYTES.load(Ordering::Relaxed);
+        let base_swapped = super::L0_SWAPPED.load(Ordering::Relaxed);
+        let base_pending = super::L0_SWAP_PENDING.load(Ordering::Relaxed);
+        let base_gen = super::BUFFERS_CHANGED.load(Ordering::SeqCst);
+
+        let cold_s = make_l1(cold_k).expect("cold_l1");
+        let hot_s = make_l0(hot_k).expect("hot_l0");
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram + W);
+
+        // Hold extra clones simulating in-flight recording threads (`strong_count > 1`).
+        let cold_in_flight = cold_s.clone();
+        let hot_in_flight = hot_s.clone();
+        {
+            let mut map = super::LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            map.insert(cold_k, cold_s);
+            map.insert(hot_k, hot_s);
+        }
+
+        // Phase A: retire cold_k from LOOSE and earmark its VRAM buffer for hot_k.
+        let retired_cold = {
+            let mut map = super::LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let removed = map.remove(&cold_k).expect("cold_k in LOOSE");
+            super::SWAP_DEMOTED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cold_k, crate::host::now_ms());
+            super::SWAP_IN_FLIGHT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hot_k);
+            *removed.swap_target.lock().unwrap_or_else(|e| e.into_inner()) = Some((hot_k, cold_k));
+            removed.has_swap_target.store(true, Ordering::Release);
+            super::L0_SWAP_PENDING.fetch_add(1, Ordering::Relaxed);
+            super::BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+            removed
+        };
+        assert_eq!(super::L0_SWAP_PENDING.load(Ordering::Relaxed), base_pending + 1);
+        assert!(super::BUFFERS_CHANGED.load(Ordering::SeqCst) > base_gen);
+        // VRAM still accounted while in-flight clone is alive.
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram + W);
+
+        // Phase B: finish all in-flight uses of cold_l1 so Drop runs.
+        drop(retired_cold);
+        drop(cold_in_flight);
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram);
+        assert_eq!(super::L0_SWAP_PENDING.load(Ordering::Relaxed), base_pending);
+        assert!(!super::SWAP_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&hot_k));
+        assert!(super::SWAP_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&hot_k));
+        assert!(super::SWAP_READY.lock().unwrap_or_else(|e| e.into_inner()).contains(&hot_k));
+
+        // Phase C: let_go_idle() drains SWAP_READY and retires hot_k from LOOSE
+        // even while `hot_in_flight` keeps `strong_count > 1`.
+        let gen_before_c = super::BUFFERS_CHANGED.load(Ordering::SeqCst);
+        super::let_go_idle();
+        assert!(!super::LOOSE.read().unwrap_or_else(|e| e.into_inner()).contains_key(&hot_k));
+        assert!(super::BUFFERS_CHANGED.load(Ordering::SeqCst) > gen_before_c);
+        assert!(super::L0_SWAPPED.load(Ordering::Relaxed) >= base_swapped + 1);
+
+        // Consume recycled VRAM buffer as `loose()` does and verify 0 VRAM drift.
+        let (recycled, _) = super::SWAP_RESERVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&hot_k)
+            .expect("recycled buffer in SWAP_RESERVED");
+        assert_eq!(crate::host::references(&recycled), 1);
+        super::WINDOW_CARD_BYTES.fetch_add(W, Ordering::Relaxed);
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram + W);
+        drop(recycled);
+        super::WINDOW_CARD_BYTES.fetch_sub(W, Ordering::Relaxed);
+        drop(hot_in_flight);
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram);
+
+        // Expiry path: expired reservation drops cleanly with 0 WINDOW_CARD_BYTES drift.
+        let cold_s2 = make_l1(cold_k2).expect("cold_l1_2");
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram + W);
+        super::SWAP_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).insert(hot_k2);
+        *cold_s2.swap_target.lock().unwrap_or_else(|e| e.into_inner()) = Some((hot_k2, cold_k2));
+        cold_s2.has_swap_target.store(true, Ordering::Release);
+        super::L0_SWAP_PENDING.fetch_add(1, Ordering::Relaxed);
+        drop(cold_s2);
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram);
+        super::expire_swap_tables(crate::host::now_ms() + 20_000);
+        assert!(!super::SWAP_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&hot_k2));
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram);
+        super::SWAP_DEMOTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&cold_k);
+
+        // Pinned cold_l1 filter (Phase A): a cold_l1 whose D3D12 buffer is held
+        // by `HostHeap::kept` (`references > 1`) must be skipped and counted in
+        // `pinned_cold`, while an unpinned cold_l1 is selected instead.
+        let pinned_k = (0x7f00_0040_0000u64, W);
+        let free_k = (0x7f00_0050_0000u64, W);
+        let pinned_s = make_l1(pinned_k).expect("pinned_l1");
+        let free_s = make_l1(free_k).expect("free_l1");
+        pinned_s.last_hits.store(5, Ordering::Relaxed);
+        free_s.last_hits.store(20, Ordering::Relaxed);
+        let kept_com_ref = pinned_s.buffer.clone(); // simulates HostHeap::kept
+        let mut fake_loose = std::collections::BTreeMap::new();
+        fake_loose.insert(pinned_k, pinned_s.clone());
+        fake_loose.insert(free_k, free_s.clone());
+        let (cands, pinned_cnt) = super::collect_unpinned_cold_l1(&fake_loose, &[]);
+        assert_eq!(pinned_cnt, 1);
+        assert_eq!(cands, vec![(20, free_k, W)]);
+        drop(fake_loose);
+        drop(free_s);
+
+        // Phase B safeguard: if Drop runs while `references(&self.buffer) > 1`,
+        // abort cleanly, remove `cold_k` from `SWAP_DEMOTED`, increment
+        // `L0_SWAP_ABORTED`, and do not insert into `SWAP_RESERVED`/`SWAP_READY`.
+        let abort_hot_k = (0x7f00_0060_0000u64, W);
+        let base_aborted = super::L0_SWAP_ABORTED.load(Ordering::Relaxed);
+        super::SWAP_DEMOTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pinned_k, crate::host::now_ms());
+        super::SWAP_IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(abort_hot_k);
+        *pinned_s.swap_target.lock().unwrap_or_else(|e| e.into_inner()) = Some((abort_hot_k, pinned_k));
+        pinned_s.has_swap_target.store(true, Ordering::Release);
+        super::L0_SWAP_PENDING.fetch_add(1, Ordering::Relaxed);
+        drop(pinned_s); // kept_com_ref is still alive -> references == 2
+        assert_eq!(super::L0_SWAP_ABORTED.load(Ordering::Relaxed), base_aborted + 1);
+        assert!(!super::SWAP_DEMOTED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&pinned_k));
+        assert!(!super::SWAP_RESERVED.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&abort_hot_k));
+        assert!(!super::SWAP_READY.lock().unwrap_or_else(|e| e.into_inner()).contains(&abort_hot_k));
+        assert!(!super::SWAP_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&abort_hot_k));
+        assert_eq!(super::WINDOW_CARD_BYTES.load(Ordering::Relaxed), base_vram);
+        drop(kept_com_ref);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn hot_promote_dual_headroom_cap_and_expiry() {
+        use std::sync::atomic::Ordering;
+        const MB: u64 = 1 << 20;
+        let budget = 10_934 * MB;
+        let win = 4 * MB;
+
+        // Between 750 MB and 1,200 MB free (1,034 MB free): normal rejected, hot admitted.
+        let used_mid = budget - 1_034 * MB;
+        assert!(!super::window_vram_fits(budget, used_mid, win, false));
+        assert!(super::window_vram_fits(budget, used_mid, win, true));
+
+        // Above 1,200 MB free: both admitted.
+        let used_low = budget - 1_500 * MB;
+        assert!(super::window_vram_fits(budget, used_low, win, false));
+        assert!(super::window_vram_fits(budget, used_low, win, true));
+
+        // Below 750 MB free (734 MB free): both rejected.
+        let used_high = budget - 734 * MB;
+        assert!(!super::window_vram_fits(budget, used_high, win, false));
+        assert!(!super::window_vram_fits(budget, used_high, win, true));
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // Create 10 hot L0 windows (4 MiB each) with strong_count > 1 AND references > 1.
+        let mut fake_loose = std::collections::BTreeMap::new();
+        let mut keep_arcs = Vec::new();
+        let mut keep_coms = Vec::new();
+        for i in 0u64..10 {
+            let key = (0x7f10_0000_0000u64 + (i << 24), win);
+            let (buf, data) = host.shared_buffer(64 << 10).expect("shared_buffer");
+            // SAFETY: live D3D12 buffer.
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            let mut s = super::Shadow::new(buf, data, gpu, key.0, key.1);
+            s.window = true;
+            s.last_hits.store(1_000 + i * 500, Ordering::Relaxed);
+            let arc = Arc::new(s);
+            keep_coms.push(arc.buffer.clone()); // references > 1
+            keep_arcs.push(arc.clone());        // strong_count > 1
+            fake_loose.insert(key, arc);
+        }
+
+        let base_promoted = super::L0_PROMOTED.load(Ordering::Relaxed);
+        let base_gen = super::BUFFERS_CHANGED.load(Ordering::SeqCst);
+        let now_ms = crate::host::now_ms();
+        let mut promoted_keys = std::collections::HashSet::new();
+        let mut swapped_gone = Vec::new();
+        let invalidated = super::promote_hot_l0_windows(
+            &mut fake_loose,
+            &[],
+            64 * MB,
+            now_ms,
+            8,
+            &mut promoted_keys,
+            &mut swapped_gone,
+        );
+        assert!(invalidated);
+        if invalidated {
+            super::BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+        }
+        assert!(super::BUFFERS_CHANGED.load(Ordering::SeqCst) > base_gen);
+        // Capped at 8 per sweep; 2 coldest remain in fake_loose.
+        assert_eq!(promoted_keys.len(), 8);
+        assert_eq!(swapped_gone.len(), 8);
+        assert_eq!(fake_loose.len(), 2);
+        assert_eq!(super::L0_PROMOTED.load(Ordering::Relaxed), base_promoted + 8);
+        {
+            let hot_tbl = super::PROMOTE_HOT.lock().unwrap_or_else(|e| e.into_inner());
+            for k in &promoted_keys {
+                assert!(hot_tbl.contains_key(k));
+            }
+        }
+        // Expire PROMOTE_HOT after 15 s cleanly.
+        super::expire_swap_tables(now_ms + 20_000);
+        {
+            let hot_tbl = super::PROMOTE_HOT.lock().unwrap_or_else(|e| e.into_inner());
+            for k in &promoted_keys {
+                assert!(!hot_tbl.contains_key(k));
+            }
+        }
+        drop(swapped_gone);
+        drop(fake_loose);
+        drop(keep_arcs);
+        drop(keep_coms);
     }
 }
 

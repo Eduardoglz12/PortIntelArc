@@ -227,6 +227,26 @@ const JOINED: usize = 11;
 
 /// An execution ran with `verdict`; `joined` if it was recorded with the
 /// run before it.
+static REBOUND_KINDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Records which binding category caused `Verdict::Rebound`:
+/// 0: root view only (`Set*Root{CBV,SRV,UAV}` — mergeable via inline CommandSignature),
+/// 1: descriptor table changed, 2: VB/IB changed, 3: pipeline/heap changed, 4: mixed/other.
+pub(crate) fn note_rebound(table: bool, view: bool, vb_ib: bool, pipe_heap: bool) {
+    let idx = if view && !table && !vb_ib && !pipe_heap {
+        0
+    } else if table {
+        1
+    } else if vb_ib {
+        2
+    } else if pipe_heap {
+        3
+    } else {
+        4
+    };
+    REBOUND_KINDS[idx].fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn count(verdict: Verdict, joined: bool) {
     COUNTS[verdict as usize].fetch_add(1, Ordering::Relaxed);
     if joined {
@@ -242,13 +262,17 @@ pub(crate) fn line(frames: f64) {
     if all == 0.0 {
         return;
     }
+    let [rb_view_only, rb_table, rb_vbib, rb_pipe, rb_other] =
+        std::array::from_fn::<f64, 5, _>(|i| REBOUND_KINDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
          (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
          list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
          or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
-         by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
-         root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
+         by a pass of their own, {rebound:.0} after the title changed their binding (view_only={rb_view_only:.0}, \
+         table={rb_table:.0}, vb_ib={rb_vbib:.0}, pipe_heap={rb_pipe:.0}, other={rb_other:.0}), {constants:.0} after \
+         it changed root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their \
+         record apart",
         if on() { "on" } else { "off" }
     );
 }

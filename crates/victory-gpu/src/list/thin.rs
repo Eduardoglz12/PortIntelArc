@@ -191,7 +191,13 @@ impl Front {
         self.words.extend_from_slice(args);
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= CHUNK
+            && !(crate::host::two_queues::has_skip_shaders()
+                && self
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.kind == crate::host::two_queues::COMPUTE))
+        {
             self.hand_over();
         }
     }
@@ -216,7 +222,13 @@ impl Front {
         self.words[at] = op | len << 16;
         if self.here {
             self.run_here();
-        } else if self.words.len() >= CHUNK {
+        } else if self.words.len() >= CHUNK
+            && !(crate::host::two_queues::has_skip_shaders()
+                && self
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.kind == crate::host::two_queues::COMPUTE))
+        {
             self.hand_over();
         }
     }
@@ -259,7 +271,7 @@ static WORK: Condvar = Condvar::new();
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS: Mutex<[Vec<usize>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle; draws of the bake translated at the
@@ -289,8 +301,11 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
-    /// The list of ours (0: none yet).
+    /// The list of ours (0: none yet), and the D3D12 list kind it was
+    /// allocated with (may be downgraded from `COMPUTE` to `0` (`DIRECT`) by
+    /// `VICTORY_ASYNC_SKIP_SHADERS`).
     back: usize,
+    back_kind: u32,
     /// That list was closed by the stream.
     closed: bool,
     /// Streams handed over, and of them translated (in order).
@@ -338,7 +353,8 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    inner.back_kind = chosen_kind(self.kind, &chunk);
+                    inner.back = back_list(inner.back_kind) as usize;
                 }
                 (chunk, inner.back as This)
             };
@@ -364,7 +380,8 @@ impl Recording {
         let back = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
-                inner.back = back_list(self.kind) as usize;
+                inner.back_kind = chosen_kind(self.kind, &words);
+                inner.back = back_list(inner.back_kind) as usize;
             }
             inner.back as This
         };
@@ -421,7 +438,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            let idx = usize::from(crate::host::two_queues::real() && inner.back_kind == crate::host::two_queues::COMPUTE);
+            held(&BACKS)[idx].push(inner.back);
         }
     }
 }
@@ -436,6 +454,30 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// Chooses the actual host list kind for a thin recording: downgrades
+/// `COMPUTE` (`2`) to `DIRECT` (`0`) when `VICTORY_ASYNC_SKIP_SHADERS` matches
+/// any `RESET` / `SET_PIPELINE` shader in `stream`.
+fn chosen_kind(kind: u32, stream: &[u64]) -> u32 {
+    if kind != crate::host::two_queues::COMPUTE || !crate::host::two_queues::has_skip_shaders() {
+        return kind;
+    }
+    let mut i = 0;
+    while i < stream.len() {
+        let hdr = stream[i];
+        let op = hdr & 0xffff;
+        let len = (hdr >> 16) as usize;
+        if (op == Plain::SET_PIPELINE as u64 || op == RESET)
+            && len >= 1
+            && i + 1 < stream.len()
+            && crate::host::two_queues::skip_shader_pipeline(stream[i + 1] as This)
+        {
+            return 0;
+        }
+        i += 1 + len;
+    }
+    kind
+}
+
 /// A list of ours, closed (in the tests: none).
 #[cfg(test)]
 fn back_list(_kind: u32) -> This {
@@ -445,7 +487,8 @@ fn back_list(_kind: u32) -> This {
 /// A list of ours, closed.
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    let idx = usize::from(crate::host::two_queues::real() && kind == crate::host::two_queues::COMPUTE);
+    if let Some(back) = held(&BACKS)[idx].pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;

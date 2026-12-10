@@ -588,6 +588,12 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// Detailed breakdown of `OTHERS` rebinds: `[table, view, vb_ib, pipe_heap]`.
+    rebind_kinds: [u64; 4],
+    last_indirect_rebind_kinds: [u64; 4],
+    /// Last recorded GPU stage on this list: 0=none, 1=graphics, 2=compute.
+    #[cfg(feature = "diagnostics")]
+    last_stage: u8,
 }
 
 impl Drop for State {
@@ -1468,6 +1474,9 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
+        if list.is_compute() {
+            return;
+        }
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -1484,7 +1493,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.rebound(OTHERS, self.pipeline != pipeline as usize);
+        let chg = self.pipeline != pipeline as usize;
+        self.rebound(OTHERS, chg);
+        self.rebind_kinds[3] += u64::from(chg);
         self.pipeline = pipeline as usize;
     }
 
@@ -1496,7 +1507,9 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
-        self.rebound(OTHERS, was != self.heaps);
+        let chg = was != self.heaps;
+        self.rebound(OTHERS, chg);
+        self.rebind_kinds[3] += u64::from(chg);
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -1524,11 +1537,13 @@ impl State {
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         let changed = set(self.roots(compute), slot, Root::Table(handle));
         self.rebound(OTHERS, changed);
+        self.rebind_kinds[0] += u64::from(changed);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         let changed = set(self.roots(compute), slot, Root::View(address));
         self.rebound(OTHERS, changed);
+        self.rebind_kinds[1] += u64::from(changed);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -1559,6 +1574,7 @@ impl State {
             }
         }
         self.rebound(OTHERS, changed);
+        self.rebind_kinds[2] += u64::from(changed);
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
@@ -1568,11 +1584,14 @@ impl State {
             *slot = VertexView::default();
         }
         self.rebound(OTHERS, changed);
+        self.rebind_kinds[2] += u64::from(changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
+        let chg = self.index != index;
+        self.rebound(OTHERS, chg);
+        self.rebind_kinds[2] += u64::from(chg);
         self.index = index;
     }
 
@@ -1642,6 +1661,9 @@ impl State {
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
         {
+            return;
+        }
+        if list.is_compute() {
             return;
         }
         self.host_targets = Some(now);
@@ -1999,7 +2021,7 @@ impl State {
             // and back for every such draw).
             let state = if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
+                if (read && tested == self.depth) || crate::host::two_queues::real() {
                     DEPTH_READ | SHADER_RESOURCE
                 } else {
                     DEPTH_READ
@@ -2023,6 +2045,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !compute && list.is_compute() {
+            return false;
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3948,6 +3973,13 @@ impl State {
             }
         }
         // SAFETY: an open list with everything set.
+        #[cfg(feature = "diagnostics")]
+        {
+            if self.last_stage == 1 {
+                crate::copystat::note_stage_switch();
+            }
+            self.last_stage = 2;
+        }
         unsafe { list.list.Dispatch(x, y, z) };
         list.mark_uav_dirty();
         self.buffers_written();
@@ -4543,6 +4575,13 @@ impl State {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
             // SAFETY: an open list with everything set.
+            #[cfg(feature = "diagnostics")]
+            {
+                if self.last_stage == 2 {
+                    crate::copystat::note_stage_switch();
+                }
+                self.last_stage = 1;
+            }
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
             if p.stages
                 .iter()
@@ -5052,6 +5091,13 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            #[cfg(feature = "diagnostics")]
+            {
+                if self.last_stage == 2 {
+                    crate::copystat::note_stage_switch();
+                }
+                self.last_stage = 1;
+            }
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -5271,6 +5317,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
+            #[cfg(feature = "diagnostics")]
+            {
+                if self.last_stage == 2 {
+                    crate::copystat::note_stage_switch();
+                }
+                self.last_stage = 1;
+            }
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -5307,7 +5360,11 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            if crate::indirect::batch::clamp_coalesce_on() {
+                self.buffers_written();
+            } else {
+                self.batch = None;
+            }
         }
     }
 
@@ -5605,6 +5662,20 @@ impl State {
             joined
         };
         merge::count(verdict, joined);
+        if verdict == merge::Verdict::Rebound {
+            let prev = self.last_indirect_rebind_kinds;
+            let cur = self.rebind_kinds;
+            merge::note_rebound(cur[0] != prev[0], cur[1] != prev[1], cur[2] != prev[2], cur[3] != prev[3]);
+        }
+        self.last_indirect_rebind_kinds = self.rebind_kinds;
+        #[cfg(feature = "diagnostics")]
+        {
+            let st = if kind == DISPATCH { 2 } else { 1 };
+            if self.last_stage != 0 && self.last_stage != st {
+                crate::copystat::note_stage_switch();
+            }
+            self.last_stage = st;
+        }
         if !joined {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED).is_some(),
@@ -6049,7 +6120,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
+            let state = if list.is_compute() {
+                0x40
+            } else if tested != 0 && tested == *resource {
                 TESTED_DEPTH.set((tested, true));
                 DEPTH_READ | SHADER_RESOURCE
             } else {
@@ -6244,21 +6317,33 @@ const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if list.is_compute() {
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
@@ -6266,6 +6351,9 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")

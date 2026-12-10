@@ -183,21 +183,27 @@ fn step(h: &mut [u32; 4], with: [u32; 4]) {
     *h = std::array::from_fn(|i| x[(i + 1) % 4] ^ (x[i] >> 15));
 }
 
-/// The 64 threads' hashes as one, folded to 31 bits.
-fn finish(parts: &[[u32; 4]; 64]) -> u32 {
-    let mut h = parts[0];
-    for part in &parts[1..] {
-        step(&mut h, *part);
+/// The 256 threads' hashes reduced in an 8-step binary tree (matching
+/// `CARD_COMPARE` and `CARD_COMPARE_BATCH`), folded to 31 bits.
+fn finish(parts: &mut [[u32; 4]; 256]) -> u32 {
+    let mut s = 128usize;
+    while s > 0 {
+        for i in 0..s {
+            let rhs = parts[i + s];
+            step(&mut parts[i], rhs);
+        }
+        s >>= 1;
     }
+    let h = parts[0];
     let f = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
     f & 0x7FFF_FFFF
 }
 
-fn seeds() -> [[u32; 4]; 64] {
+fn seeds() -> [[u32; 4]; 256] {
     std::array::from_fn(|thread| SEED.map(|s| s.wrapping_add(thread as u32)))
 }
 
-fn tail(parts: &mut [[u32; 4]; 64], bytes: &[u8]) {
+fn tail(parts: &mut [[u32; 4]; 256], bytes: &[u8]) {
     for (thread, chunk) in bytes.chunks_exact(16).enumerate() {
         let with = std::array::from_fn(|i| u32::from_le_bytes([chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3]]));
         step(&mut parts[thread], with);
@@ -206,10 +212,10 @@ fn tail(parts: &mut [[u32; 4]; 64], bytes: &[u8]) {
 
 fn hash_plain(bytes: &[u8]) -> u32 {
     let mut parts = seeds();
-    for row in bytes.chunks(1024) {
+    for row in bytes.chunks(4096) {
         tail(&mut parts, row);
     }
-    finish(&parts)
+    finish(&mut parts)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -217,7 +223,7 @@ fn hash_plain(bytes: &[u8]) -> u32 {
 fn hash_avx2(bytes: &[u8]) -> u32 {
     use std::arch::x86_64::*;
     let mut parts = seeds();
-    let rows = bytes.chunks_exact(1024);
+    let rows = bytes.chunks_exact(4096);
     let rest = rows.remainder();
     let mul = _mm256_setr_epi32(
         MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32, MUL[0] as i32, MUL[1] as i32, MUL[2] as i32, MUL[3] as i32,
@@ -225,9 +231,9 @@ fn hash_avx2(bytes: &[u8]) -> u32 {
     let state = parts.as_mut_ptr().cast::<__m256i>();
     for row in rows {
         let from = row.as_ptr().cast::<__m256i>();
-        for k in 0..32 {
-            // SAFETY: two threads' hashes of 16 bytes each, and their 32 of
-            // the row's 1,024 bytes.
+        for k in 0..128 {
+            // SAFETY: two threads' hashes of 16 bytes each, and their 128 of
+            // the row's 4,096 bytes.
             unsafe {
                 let h = _mm256_xor_si256(_mm256_loadu_si256(state.add(k)), _mm256_loadu_si256(from.add(k)));
                 let x = _mm256_mullo_epi32(h, mul);
@@ -238,7 +244,7 @@ fn hash_avx2(bytes: &[u8]) -> u32 {
         }
     }
     tail(&mut parts, rest);
-    finish(&parts)
+    finish(&mut parts)
 }
 
 #[cfg(test)]

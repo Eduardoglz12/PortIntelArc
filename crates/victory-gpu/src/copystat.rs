@@ -213,6 +213,16 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 /// line by what they ran (a pipeline, or the kind of command): how many,
 /// their microseconds, and the longest one's.
 static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_GFX_SWITCHES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_transition() {
+    TRANSITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn note_stage_switch() {
+    COMPUTE_GFX_SWITCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// With `VICTORY_GPU_TIMING`: direct compute dispatches grouped by total
 /// threadgroup count (`x * y * z`) into 7 buckets:
@@ -1448,6 +1458,13 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    let tr = TRANSITIONS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let sw = COMPUTE_GFX_SWITCHES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    if tr > 0.0 || sw > 0.0 {
+        tracing::info!(
+            "  the card's state switches per frame (diag): {tr:.0} TransitionBarriers, {sw:.0} Compute<->Graphics switches"
+        );
+    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1455,13 +1472,17 @@ pub(crate) fn log(frames: f64) {
     compared.sort_by_key(|&((_, len), (n, _))| std::cmp::Reverse(len as u64 * n));
     tracing::info!("  compared after submissions: {} ranges; the largest follow", compared.len());
     for ((src, len), (n, written)) in compared.into_iter().take(8) {
+        let (wc, buf_len, place) = crate::shadow::diag_range_info(src as u64, len as u64);
         tracing::info!(
-            "  compared {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.3} MB/frame of it written back",
+            "  compared {src:#x}+{len:#x}: {:.1}x/frame, {:.2} MB/frame, {:.3} MB/frame of it written back (wc={}, buf={:.0} KB, place={place})",
             n as f64 / frames,
             (len as u64 * n) as f64 / 1e6 / frames,
-            written as f64 / 1e6 / frames
+            written as f64 / 1e6 / frames,
+            if wc { "yes" } else { "no" },
+            buf_len as f64 / 1024.0,
         );
     }
+    tracing::info!("  {}", crate::shadow::diag_residency_summary());
     let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
     for (id, s) in submitters.into_iter().take(4) {

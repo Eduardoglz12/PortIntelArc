@@ -265,6 +265,14 @@ impl Table {
     }
 }
 
+/// Escape switch for `indirect_clamp` coalescing & skipping redundant pre-clamp
+/// UAV barriers when no UAV writes ran (`VICTORY_CLAMP_COALESCE=0` disables; on
+/// by default).
+pub(crate) fn clamp_coalesce_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_COALESCE").is_none_or(|v| v != "0"))
+}
+
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
@@ -277,6 +285,7 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     source_res: &[&ID3D12Resource],
     jobs: u64,
+    uav_dirty: bool,
 ) {
     let after = transition(
         dst,
@@ -288,7 +297,8 @@ pub(super) fn record(
     let skip_waits = crate::copystat::barrier_test() & 2 != 0;
     #[cfg(not(feature = "diagnostics"))]
     let skip_waits = false;
-    if !skip_waits {
+    let skip_clean = clamp_coalesce_on() && !uav_dirty;
+    if !skip_waits && !skip_clean {
         for &res in source_res {
             if let Some(b) = crate::host::uav_barrier_of(res) {
                 pre.push(b);

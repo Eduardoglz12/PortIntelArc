@@ -466,10 +466,7 @@ impl Own {
                 state = Some(write);
             }
             let hashed = shadow.card_has_before();
-            if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
-            {
+            if let Some(was) = state && hashed {
                 last.push(transition(&shadow.buffer, was, read));
             }
         }

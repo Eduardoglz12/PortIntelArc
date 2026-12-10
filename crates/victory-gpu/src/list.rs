@@ -298,7 +298,8 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
+    std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -320,10 +321,12 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
+    let compute = compute && crate::host::two_queues::real();
+    let idx = usize::from(compute);
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let taken = idle.0[idx].pop();
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
@@ -331,7 +334,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()),
     }
 }
 
@@ -351,7 +354,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let idx = usize::from(host.is_compute());
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0[idx].len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -361,8 +365,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle.0[idx].len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0[idx].push(Idle(host, bytes));
             idle.1 += bytes;
         }
     }
@@ -400,7 +404,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(list.kind == crate::host::two_queues::COMPUTE) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -477,15 +481,15 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = fresh_list(list.kind == crate::host::two_queues::COMPUTE) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -551,13 +555,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let list = this.cast_mut().cast::<List>();
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let compute = unsafe { (*list).kind == crate::host::two_queues::COMPUTE };
+        let Some(fresh) = fresh_list(compute) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
@@ -684,7 +691,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list_for(kind == crate::host::two_queues::COMPUTE) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -802,7 +809,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
-            let wanted = crate::host::texture_state(b.last as u32);
+            let wanted = crate::host::effective_state(list.is_compute(), crate::host::texture_state(b.last as u32));
             let (texture, before) = list.transition(b.first, wanted)?;
             Some(Barrier {
                 kind: 0,
@@ -884,6 +891,22 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             }
         }
         if !host.is_empty() {
+            if crate::host::barrier_dedup() && host.len() > 1 {
+                let mut deduped: Vec<Barrier> = Vec::with_capacity(host.len());
+                for b in host {
+                    let is_dup = deduped.iter().any(|prev| {
+                        prev.kind == b.kind
+                            && prev.flags == b.flags
+                            && prev.first == b.first
+                            && prev.second == b.second
+                            && prev.last == b.last
+                    });
+                    if !is_dup {
+                        deduped.push(b);
+                    }
+                }
+                host = deduped;
+            }
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -925,7 +948,11 @@ fn ensure_transition(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = transition {
+        let state = crate::host::effective_state(list.is_compute(), state);
         let state = crate::host::legal_state(texture, state);
+        if before == state {
+            return;
+        }
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
@@ -1460,6 +1487,9 @@ extern "system" fn clear_rtv(
         else {
             return;
         };
+        if list.is_compute() {
+            return;
+        }
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -1511,6 +1541,9 @@ extern "system" fn clear_dsv(
         else {
             return;
         };
+        if list.is_compute() {
+            return;
+        }
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -2645,7 +2678,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(list.kind == crate::host::two_queues::COMPUTE) else {
             return;
         };
         current.close();

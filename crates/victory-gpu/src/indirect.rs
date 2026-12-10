@@ -624,7 +624,7 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, &source_res, jobs);
+    batch::record(c, &list.list, (&dst, before), budget, sources, &source_res, jobs, list.uav_dirty());
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -1068,19 +1068,23 @@ void main() {
                     warp.list.Dispatch(1, 1, 1);
                 }
                 for (i, &(piece, out_slot)) in pairs.iter().enumerate() {
+                    let slot = (i as u32) & 7;
+                    let meta = (SKEW & 0xFFFF) | (slot << 16) | ((mode & 3) << 20);
                     jobs_ptr
-                        .cast::<[u32; 2]>()
+                        .cast::<[u32; 4]>()
                         .add(job_base_entries as usize + i)
-                        .write_volatile([piece, out_slot * 4]);
+                        .write_volatile([piece, out_slot * 4, meta, size as u32]);
                 }
                 warp.list.SetComputeRootSignature(&batch.root);
                 warp.list.SetPipelineState(&batch.pso);
-                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
-                warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
-                warp.list.SetComputeRootUnorderedAccessView(3, h_batch_gpu);
-                warp.list.SetComputeRootUnorderedAccessView(4, d_batch_gpu);
-                let constants = [SKEW, size as u32, job_base_entries * 8, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, d_batch_gpu);
+                for s in 0..8u32 {
+                    warp.list.SetComputeRootShaderResourceView(3 + s, now_gpu);
+                    warp.list.SetComputeRootUnorderedAccessView(11 + s, h_batch_gpu);
+                }
+                let base_bytes = job_base_entries * 16;
+                warp.list.SetComputeRoot32BitConstants(0, 1, (&raw const base_bytes).cast(), 0);
                 warp.list.Dispatch(pairs.len() as u32, 1, 1);
             }
             warp.submit_and_wait();
@@ -3154,7 +3158,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], &[], table_gpu);
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], &[], table_gpu, true);
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0, 0, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
@@ -3264,7 +3268,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu, src_gpu, src_gpu, src_gpu, src_gpu], &[], table_gpu);
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu, src_gpu, src_gpu, src_gpu, src_gpu], &[], table_gpu, true);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0, 0, 0, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
@@ -3312,7 +3316,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], &[], table_gpu);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], &[], table_gpu, true);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3545,7 +3549,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; batch::SOURCES], &[], tables_gpu + k);
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; batch::SOURCES], &[], tables_gpu + k, true);
                         // SAFETY: the mapped table; the list has not run.
                         table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0, 0, 0, 0, 0]) };
                     }

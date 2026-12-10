@@ -322,6 +322,9 @@ pub(super) struct Writer {
     from: usize,
     to: usize,
     copy: bool,
+    /// Submission number (`Flight::number`) that wrote this range, or `0` if
+    /// already landed / non-flight write.
+    flight: u64,
 }
 
 /// What `items` of the line write.
@@ -330,12 +333,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     for item in items {
         match item {
             Late::Run(flight) => {
+                let num = flight.number;
                 for (shadow, ranges) in &flight.back {
                     out.extend(ranges.iter().map(|&(from, to)| Writer {
                         shadow: Some(shadow.clone()),
                         from,
                         to,
                         copy: false,
+                        flight: num,
                     }));
                 }
                 for &i in &flight.order {
@@ -345,16 +350,18 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                             from: at,
                             to: at + rows.saturating_sub(1) * pitch + row,
                             copy: false,
+                            flight: num,
                         });
                     }
                 }
-                out.extend(flight.own.iter().flat_map(Taken::copied));
+                out.extend(flight.own.iter().flat_map(|t| t.copied(num)));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
                 shadow: None,
                 from: *at,
                 to: *at + *bytes,
                 copy: false,
+                flight: 0,
             }),
             Late::Signal(..) => {}
         }
@@ -368,14 +375,14 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
         return Vec::new();
     }
     let flying = line.line.iter().filter_map(|l| match l {
-        Late::Run(flight) => flight.own.as_ref(),
+        Late::Run(flight) => flight.own.as_ref().map(|t| (t, flight.number)),
         _ => None,
     });
     let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
         shadow: w.shadow.clone(),
         ..*w
     });
-    flying.flat_map(Taken::copied).chain(landing).collect()
+    flying.flat_map(|(t, num)| t.copied(num)).chain(landing).collect()
 }
 
 /// Whether `runs` refresh another host copy of a destination in `copies`,
@@ -390,6 +397,19 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
+            Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
+            _ => false,
+        })
+    })
+}
+
+fn copied_read_non_refresh(copies: &[Writer], runs: &[&HostList]) -> bool {
+    if copies.is_empty() {
+        return false;
+    }
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| match step {
             Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
             Step::Plane((at, len), _) => copies.iter().any(|w| w.from < at.saturating_add(*len) && *at < w.to),
             _ => false,
@@ -848,8 +868,9 @@ struct Own {
 // lands it, then nobody until it is taken out of `POOL`).
 unsafe impl Send for Own {}
 
-/// Those that have landed: closed, their steps dropped.
-static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+/// Those that have landed: closed, their steps dropped, split by Direct (0)
+/// and Compute (1) list type.
+static POOL: Mutex<[Vec<Own>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
@@ -869,6 +890,9 @@ pub(super) struct Taken {
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
     slots: Option<Slots>,
+    /// Flight numbers (`Flight::number`) in the air whose writes overlap the
+    /// ranges this `card_steps` list reads, for flight-scoped `two_queues` sync.
+    after_flights: Vec<u64>,
 }
 
 /// The descriptor slots a submission's steps on the card fill: each is
@@ -921,12 +945,18 @@ impl Taken {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
-    fn copied(&self) -> impl Iterator<Item = Writer> {
-        self.copied.iter().map(|(shadow, from, to)| Writer {
+    /// Flight numbers whose writes this `card_steps` list reads.
+    pub(super) fn after_flights(&self) -> &[u64] {
+        &self.after_flights
+    }
+
+    fn copied(&self, flight: u64) -> impl Iterator<Item = Writer> {
+        self.copied.iter().map(move |(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
             from: *from,
             to: *to,
             copy: true,
+            flight,
         })
     }
 
@@ -935,7 +965,8 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        let idx = usize::from(self.own.list.is_compute());
+        POOL.lock().unwrap_or_else(|e| e.into_inner())[idx].push(self.own);
     }
 }
 
@@ -946,7 +977,7 @@ impl Host {
     /// way or the old wait is due. Under the submission lock. With `later`
     /// the slots it fills are not written here but kept in it
     /// ([`Taken::slots`]).
-    pub(super) fn card_steps(&self, runs: &[&HostList], later: bool) -> Option<Taken> {
+    pub(super) fn card_steps(&self, runs: &[&HostList], later: bool, compute: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -957,11 +988,14 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        let has_copied_read = copied_read(&copies, runs);
+        if blocked_by(&written, runs, false).is_none() && !has_copied_read {
+            return None;
+        }
+        let taken = if copied_read_non_refresh(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs, later)
+            self.take_steps(&written, &copies, runs, later, compute)
         };
         match taken {
             Ok(taken) => taken,
@@ -976,7 +1010,14 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(
+        &self,
+        written: &[(usize, usize)],
+        copies: &[Writer],
+        runs: &[&HostList],
+        later: bool,
+        compute: bool,
+    ) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps, mut dests) = does_and_fills(written, runs, true);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
@@ -984,7 +1025,39 @@ impl Host {
             return Err(PLACED_READER);
         }
         let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
-        if chosen.is_empty() {
+        let mut refresh_syncs: Vec<(Arc<Shadow>, Arc<Shadow>, usize, usize, u64)> = Vec::new();
+        if !copies.is_empty() {
+            for list in runs {
+                for step in &list.deferred().copies {
+                    let Step::Refresh(dst_shadow, at, len) = step else { continue };
+                    let (r_from, r_to) = (*at, *at + *len);
+                    let mut hit_ranges: Vec<(usize, usize)> = Vec::new();
+                    for w in copies {
+                        if w.from < r_to && r_from < w.to {
+                            let Some(src_shadow) = w.shadow.as_ref() else {
+                                return Err("a copy done on the card is read through another host copy");
+                            };
+                            if Arc::ptr_eq(src_shadow, dst_shadow) {
+                                continue;
+                            }
+                            let ov_from = w.from.max(r_from);
+                            let ov_to = w.to.min(r_to);
+                            if hit_ranges.iter().any(|&(a, b)| a < ov_to && ov_from < b) {
+                                return Err("a copy done on the card is read through another host copy");
+                            }
+                            hit_ranges.push((ov_from, ov_to));
+                            let key = (Arc::as_ptr(src_shadow) as usize, Arc::as_ptr(dst_shadow) as usize, ov_from, ov_to);
+                            if !refresh_syncs.iter().any(|(s, d, f, t, _)| {
+                                (Arc::as_ptr(s) as usize, Arc::as_ptr(d) as usize, *f, *t) == key
+                            }) {
+                                refresh_syncs.push((src_shadow.clone(), dst_shadow.clone(), ov_from, ov_to, w.flight));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if chosen.is_empty() && refresh_syncs.is_empty() {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
@@ -993,24 +1066,52 @@ impl Host {
             let mut all = writers(&line.line);
             all.extend(line.landing.iter().map(|w| Writer {
                 shadow: w.shadow.clone(),
+                flight: 0,
                 ..*w
             }));
             all
         };
-        let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
-        // The places read (host copy, address, bytes, level), by their number
-        // in `read_at`: where in the buffer between their bytes are is laid
-        // out once all are known ([`lay_out`]), and `Op::at` holds the number
-        // until then.
-        let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        let mut after_flights: Vec<u64> = Vec::new();
+        let cap = chosen.len() + refresh_syncs.len();
+        let mut ops: Vec<Op> = Vec::with_capacity(cap);
+        let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::with_capacity_and_hasher(cap, Default::default());
         let mut read_at: Vec<Place> = Vec::new();
-        // The host copy each of `read_at` reads.
         let mut read_from: Vec<Arc<Shadow>> = Vec::new();
-        // Some 2,800 fills a frame, of a few hundred places: what holds each
-        // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut room: HashMap<usize, ()> = HashMap::default();
-        for &(i, level) in &chosen {
+        let level_shift = u32::from(!refresh_syncs.is_empty());
+        for (src_shadow, dst_shadow, ov_from, ov_to, flight) in refresh_syncs {
+            let len = ov_to - ov_from;
+            if len == 0 {
+                continue;
+            }
+            if two_queues::on() && flight != 0 {
+                after_flights.push(flight);
+            }
+            let place = (Arc::as_ptr(&src_shadow) as usize, ov_from, len, 0u32);
+            let number = match places.get(&place) {
+                Some(&number) => number,
+                None => {
+                    if !mapped(ov_from, ov_to, &mut room) {
+                        return Err("not all of what it reads is mapped");
+                    }
+                    read_at.push(Place { from: place.0, src: ov_from, len, level: 0, slot: false, at: 0 });
+                    read_from.push(src_shadow.clone());
+                    places.insert(place, read_at.len() - 1);
+                    read_at.len() - 1
+                }
+            };
+            ops.push(Op {
+                from: (src_shadow, ov_from),
+                len,
+                at: number as u64,
+                level: 0,
+                to: To::Copy(dst_shadow, ov_from),
+            });
+        }
+        let sync_ops = ops.len();
+        for &(i, raw_level) in &chosen {
+            let level = raw_level + level_shift;
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -1024,6 +1125,13 @@ impl Host {
                 Some(from) => from.clone(),
                 None => {
                     let from = holder(&writers, src, src + len)?;
+                    if two_queues::on() {
+                        for w in &writers {
+                            if w.flight != 0 && w.from < src + len && src < w.to {
+                                after_flights.push(w.flight);
+                            }
+                        }
+                    }
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -1058,6 +1166,7 @@ impl Host {
                         from: dst,
                         to: dst + len,
                         copy: true,
+                        flight: 0,
                     });
                     held.retain(|&(s, l), _| !(s < dst + len && dst < s + l));
                     To::Copy(to, dst)
@@ -1093,7 +1202,7 @@ impl Host {
             op.at = read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(own) = self.own_list(compute) else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -1115,7 +1224,7 @@ impl Host {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
         let mut copied = Vec::new();
-        for op in &ops {
+        for op in &ops[sync_ops..] {
             if let To::Copy(to, dst) = &op.to {
                 to.gpu_writes(&own.list, *dst as u64, op.len as u64);
                 copied.push((to.clone(), *dst, *dst + op.len));
@@ -1203,24 +1312,29 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        after_flights.sort_unstable();
+        after_flights.dedup();
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
             slots,
+            after_flights,
         }))
     }
 
     /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    fn own_list(&self, compute: bool) -> Option<Own> {
+        let compute = compute && two_queues::real();
+        let idx = usize::from(compute);
+        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner())[idx].pop();
         if let Some(own) = pooled {
             own.list.reset();
             return Some(own);
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
-        let list = self.new_list().ok()?;
+        let list = self.new_list_for(compute).ok()?;
         Some(Own { list, between })
     }
 }
@@ -1647,7 +1761,7 @@ mod tests {
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
+        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false, flight: 0 }];
         assert!(holder(&writers, 104, 120).is_err());
     }
 
@@ -1667,7 +1781,7 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(false).unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
@@ -1703,8 +1817,8 @@ mod tests {
         a_bytes[33..133].copy_from_slice(&was[33..133]);
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
-        POOL.lock().unwrap().push(own);
-        let own = host.own_list().unwrap();
+        POOL.lock().unwrap()[0].push(own);
+        let own = host.own_list(false).unwrap();
         own.list.close();
     }
 

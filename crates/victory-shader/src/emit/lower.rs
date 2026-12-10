@@ -7199,6 +7199,15 @@ impl<'a> Lower<'a> {
         super::shader_opt() & super::bitcode::opt::WIDE != 0
     }
 
+    /// Whether multi-dword scalar `s_buffer_load_dwordx*` loads are vectorized
+    /// into 2/3/4-dword `rawBufferLoad.f32` calls (`VICTORY_SCALAR_VEC_LOAD=0`
+    /// disables; on by default). Unlike `opt::WIDE`, this only widens scalar
+    /// loads and leaves divergent vector loads untouched.
+    fn scalar_vec_load() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_VEC_LOAD").is_none_or(|v| v != "0"))
+    }
+
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,
     /// read in the current block by one call for every four of them
     /// ([`Self::wide_loads`]). They are the dwords of ONE console load,
@@ -7214,8 +7223,12 @@ impl<'a> Lower<'a> {
         let mut out = Vec::with_capacity(count as usize);
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let off = self.s.m.i32(4 * first);
-            let a = self.s.m.bin(c, Bin::Add, addr, off);
+            let a = if first == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * first);
+                self.s.m.bin(c, Bin::Add, addr, off)
+            };
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,
@@ -7315,7 +7328,7 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             let mut raw = Vec::new();
-            let wide = Self::wide_loads();
+            let wide = (Self::wide_loads() || Self::scalar_vec_load()) && count > 1;
             if wide {
                 let dwords = self.raw_dwords(h, addr, count);
                 raw.extend(dwords.into_iter().map(|x| (x, zero)));
@@ -7373,8 +7386,14 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
-                for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+            if (Self::wide_loads() || Self::scalar_vec_load()) && count > 1 {
+                let c = self.cur;
+                for (k, mut x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
+                    if size && root {
+                        let (most, zero) = (self.s.m.i32(1 << 20), self.s.m.i32(0));
+                        let sane = self.s.m.cmp(c, pred::IULT, x, most);
+                        x = self.s.m.select(c, sane, x, zero);
+                    }
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
                 return Ok(());
