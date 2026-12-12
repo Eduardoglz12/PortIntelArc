@@ -475,14 +475,17 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let has_copy = does.iter().any(|d| matches!(d, Does::Copy { .. }));
     let has_placed = does.iter().any(|d| matches!(d, Does::Placed { .. }));
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut remaining: Vec<usize> = Vec::with_capacity(does.len());
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
             Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
-            _ => {}
+            Does::Fill { to: false, .. } => {}
+            _ => remaining.push(i),
         }
     }
     while !more.is_empty() {
@@ -491,7 +494,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -504,27 +510,34 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
                 }
             }
         }
+        let mut round_read = Vec::new();
+        let mut round_written = Vec::new();
         if !reads.is_empty() {
-            join_ranges(&mut read, reads);
+            join_ranges(&mut round_read, reads);
+            join_ranges(&mut read, round_read.clone());
         }
         if !writes.is_empty() {
-            join_ranges(&mut written, writes);
+            join_ranges(&mut round_written, writes);
+            join_ranges(&mut written, round_written.clone());
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
-        if !written.is_empty() || has_copy {
-            for (i, d) in does.iter().enumerate() {
-                // A fill that cannot be taken is looked at below.
-                if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
-                    continue;
+        if !round_written.is_empty() || !round_read.is_empty() {
+            remaining.retain(|&i| {
+                if taken[i] {
+                    return false;
                 }
-                if let Some((r, w)) = reads_writes(d)
-                    && (touched(&written, r) || touched(&written, w) || touched(&read, w))
+                if let Some((r, w)) = reads_writes(&does[i])
+                    && (touched(&round_written, r)
+                        || touched(&round_written, w)
+                        || touched(&round_read, w))
                 {
                     more.push(i);
+                    return false;
                 }
-            }
+                true
+            });
         }
     }
     // A copy at its place in a list comes after what is done in front of all
@@ -805,11 +818,12 @@ enum To {
 /// as the submission's lists expect them.
 fn record(
     first: bool,
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
+    let list = &host_list.list;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
@@ -831,26 +845,48 @@ fn record(
     // its call) and are promoted by their first use.
     unsafe {
         if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            // What earlier lists' shaders wrote to `sources`, targeted per buffer
+            // (fallback to global UAV barrier only when no targeted buffer applies).
+            let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(sources.len().max(1));
+            for &b in &sources {
+                if let Some(uav) = super::uav_barrier_of(b) {
+                    uavs.push(uav);
+                }
+            }
+            if uavs.is_empty() {
+                uavs.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                });
+            }
+            list.ResourceBarrier(&uavs);
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
+        let qr = if !reads.is_empty() {
+            host_list.prof_begin(super::gpu_prof::OP_CARD_STEPS, 0)
+        } else {
+            None
+        };
         for &(buffer, offset, at, len) in reads {
             list.CopyBufferRegion(between, at, buffer, offset, len);
         }
+        host_list.prof_end(qr);
         list.ResourceBarrier(&barriers);
+        let qw = if !writes.is_empty() {
+            host_list.prof_begin(super::gpu_prof::OP_CARD_STEPS, 1)
+        } else {
+            None
+        };
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
+        host_list.prof_end(qw);
         if !done.is_empty() {
             list.ResourceBarrier(&done);
         }
@@ -1252,7 +1288,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(level == 0, &own.list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -1785,13 +1821,13 @@ mod tests {
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
-            &own.list.list,
+            &own.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(false, &own.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();

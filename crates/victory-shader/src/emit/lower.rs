@@ -374,6 +374,8 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// Dwords reserved per console wave for `exchange` (4 when `VICTORY_WAVE_FUSE` is on, else 2).
+    exchange_stride: u32,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1923,6 +1925,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_stride = 2u32;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
@@ -2036,9 +2039,19 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through exchange dwords past the program's LDS (4 per
+                                // console wave when `VICTORY_WAVE_FUSE` is on so 2-dword exchanges
+                                // halve group barriers from 4 -> 2, else 2 per console wave).
+                                let waves = group.div_ceil(64);
+                                exchange_stride = if Lower::wave_fuse()
+                                    && s.lds_dwords + 4 * waves <= HOST_LDS_DWORDS
+                                {
+                                    4
+                                } else {
+                                    2
+                                };
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                s.lds_dwords += exchange_stride * waves;
                             }
                         }
                     }
@@ -2271,6 +2284,7 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            exchange_stride,
             halves,
             wave_base: None,
             pairs,
@@ -2768,8 +2782,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves2(self.cur, r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -4994,6 +5007,65 @@ impl<'a> Lower<'a> {
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
+    /// Whether 2-dword cross-half wave64 exchanges (`v_readfirstlane_b32`,
+    /// 64-bit wave ops) are fused into 1 barrier pair instead of 2
+    /// (`VICTORY_WAVE_FUSE=0` disables; on by default).
+    fn wave_fuse() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FUSE").is_none_or(|v| v != "0"))
+    }
+
+    /// Fused 2-dword variant of [`Self::exchange_halves`]: exchanges `(mine0, mine1)`
+    /// across both Wave32 halves in a single meeting (2 group barriers instead of 4).
+    fn exchange_halves2(&mut self, at: usize, mine0: V, mine1: V) -> Result<((V, V), (V, V)), Why> {
+        if self.pairs.is_some() {
+            if at != self.cur {
+                return Err("a lane mask exchanged after its block, in a group of several console waves");
+            }
+            let both = self.exchange_pairs(&[mine0, mine1]);
+            return Ok((both[0], both[1]));
+        }
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+            let z = self.s.m.i32(0);
+            return Ok(((mine0, z), (mine1, z)));
+        };
+        if small || self.local || self.exchange_stride < 4 {
+            let a = self.exchange_halves(at, mine0)?;
+            let b = self.exchange_halves(at, mine1)?;
+            return Ok((a, b));
+        }
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let (five, one, two, three) = (
+            self.s.m.i32(5),
+            self.s.m.i32(1),
+            self.s.m.i32(2),
+            self.s.m.i32(3),
+        );
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx0 = self.s.m.bin(at, Bin::Add, pair, half);
+        let pair2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let idx1 = self.s.m.bin(at, Bin::Add, pair2, half);
+        let lds = self.s.lds();
+        let ptr0 = self.s.m.element(at, lds, idx0);
+        let ptr1 = self.s.m.element(at, lds, idx1);
+        self.s.m.store(at, ptr0, mine0);
+        self.s.m.store(at, ptr1, mine1);
+        self.group_sync(at);
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let p0 = self.s.m.element(at, lds, pair);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, pair2);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo0 = self.s.m.load(at, p0);
+        let hi0 = self.s.m.load(at, p1);
+        let lo1 = self.s.m.load(at, p2);
+        let hi1 = self.s.m.load(at, p3);
+        self.group_sync(at);
+        Ok(((lo0, hi0), (lo1, hi1)))
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it. The halves
     /// meet ([`Self::meet`]): the results are in [`Self::cur`], which may be a new block;
@@ -5055,8 +5127,8 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if self.exchange_stride == 4 { 2 } else { 1 });
+        let twice = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, twice);
         self.pair = Some(v);
@@ -10158,14 +10230,7 @@ impl<'a> Lower<'a> {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
                         // (console waves meeting on their own: both in one meeting)
-                        let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
-                            let both = self.exchange_pairs(&[has, mine]);
-                            (both[0], both[1])
-                        } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
-                        };
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves2(c, has, mine)?;
                         let c = self.cur;
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);

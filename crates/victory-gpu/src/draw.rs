@@ -3980,7 +3980,15 @@ impl State {
             }
             self.last_stage = 2;
         }
+        let prof_q = if crate::host::gpu_prof::on() {
+            let key = p.pso.as_raw() as usize;
+            crate::host::gpu_prof::register_name(key, &p.name);
+            list.prof_begin(crate::host::gpu_prof::OP_DISPATCH, key)
+        } else {
+            None
+        };
         unsafe { list.list.Dispatch(x, y, z) };
+        list.prof_end(prof_q);
         list.mark_uav_dirty();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -4582,7 +4590,15 @@ impl State {
                 }
                 self.last_stage = 1;
             }
+            let prof_q = if crate::host::gpu_prof::on() {
+                let key = p.pso.as_raw() as usize;
+                crate::host::gpu_prof::register_name(key, &p.name);
+                list.prof_begin(crate::host::gpu_prof::OP_MESH, key)
+            } else {
+                None
+            };
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            list.prof_end(prof_q);
             if p.stages
                 .iter()
                 .any(|s| s.translated().stores || s.translated().used.iter().any(|u| u.kind == ResourceType::Uav))
@@ -5706,6 +5722,13 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                let prof_q = if crate::host::gpu_prof::on() {
+                    let key = p.pso.as_raw() as usize;
+                    crate::host::gpu_prof::register_name(key, &p.name);
+                    list.prof_begin(crate::host::gpu_prof::OP_INDIRECT, key)
+                } else {
+                    None
+                };
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -5716,9 +5739,18 @@ impl State {
                         at,
                         counter.as_ref().map(|(s, _)| &s.buffer),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
+                    );
                 };
-                list.mark_uav_dirty();
+                list.prof_end(prof_q);
+                if p.stages.iter().any(|s| {
+                    s.translated().stores
+                        || s.translated()
+                            .used
+                            .iter()
+                            .any(|u| u.kind == ResourceType::Uav)
+                }) {
+                    list.mark_uav_dirty();
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

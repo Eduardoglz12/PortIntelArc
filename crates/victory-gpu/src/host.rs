@@ -1676,6 +1676,8 @@ pub(crate) struct HostList {
     left_open: [std::sync::atomic::AtomicU64; 2],
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Zero-overhead opt-in GPU timestamp profiler (`VICTORY_GPU_PROF=1`).
+    prof: gpu_prof::ListProf,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4979,6 +4981,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+pub(crate) mod gpu_prof;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -5524,6 +5527,7 @@ impl Host {
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 uav_dirty: std::sync::atomic::AtomicBool::new(true),
+            prof: gpu_prof::ListProf::default(),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -8544,6 +8548,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.prof.resolve(&self.list);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8663,6 +8668,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
+        self.prof.collect();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         self.uav_dirty.store(true, Ordering::Relaxed);
@@ -8776,6 +8782,16 @@ impl HostList {
 
     pub(crate) fn mark_uav_dirty(&self) {
         self.uav_dirty.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn prof_begin(&self, tag: u8, key: usize) -> Option<u32> {
+        self.prof.begin(&self.list, tag, key)
+    }
+
+    #[inline]
+    pub(crate) fn prof_end(&self, q: Option<u32>) {
+        self.prof.end(&self.list, q);
     }
 
     pub(crate) fn uav_dirty(&self) -> bool {
@@ -10981,18 +10997,18 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
+        // Filter out spans known to copy nothing upfront under one journal lock
+        // BEFORE `ask_ahead` and `wide_chunks`, avoiding ~88% wasted write-watch
+        // queries and worker-thread chunk dispatches.
         let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
+        let many = false;
+        {
             let all = spans.len();
-            {
+            if all > 0 {
                 let j = crate::watch::read_journal();
                 spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+                FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
             }
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
@@ -12715,6 +12731,7 @@ impl Host {
                 crate::streamline::present_returned(called);
                 crate::streamline::present_ends(presenting);
             }
+            gpu_prof::on_present(&self.queue);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -12916,10 +12933,6 @@ pub(crate) fn effective_state(compute: bool, wanted: u32) -> u32 {
     } else {
         wanted
     }
-}
-fn handoff_all() -> bool {
-    static ALL: OnceLock<bool> = OnceLock::new();
-    *ALL.get_or_init(|| std::env::var_os("VICTORY_HANDOFF_ALL").is_some_and(|v| v == "1"))
 }
 
 /// True when `current` is a pure D3D12 read-only state that already covers
